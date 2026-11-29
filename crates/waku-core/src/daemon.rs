@@ -2084,12 +2084,13 @@ impl WakuBackend {
         ) {
             prefix_blocks.push(rot_pkg);
         }
-        if let Ok(Some(review_pkg)) =
-            crate::mcp_companion::take_pending_advisor_review_for_settings(
-                self.task_store.path(),
-                self.settings.path(),
-                session_id,
-            )
+        if !crate::mcp_companion::is_scheduled_or_cron_prompt(&prompt)
+            && let Ok(Some(review_pkg)) =
+                crate::mcp_companion::take_pending_advisor_review_for_settings(
+                    self.task_store.path(),
+                    self.settings.path(),
+                    session_id,
+                )
         {
             prefix_blocks.push(review_pkg);
         }

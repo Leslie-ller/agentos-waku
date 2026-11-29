@@ -2849,17 +2849,47 @@ pub struct SessionScaleTracker {
     last_review_at: i64,
 }
 
+pub fn is_scheduled_or_cron_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("<untrusted_fleet_index>") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SYNTHETIC_PREFIXES: &[&str] = &[
+        "[supervisor 定时巡检",
+        "[supervisor ",
+        "[定时巡检",
+        "[定时任务",
+        "[自动巡检",
+        "[scheduled ",
+        "[cron ",
+        "[heartbeat ",
+        "[auto-check ",
+        "[monitor ",
+    ];
+    SYNTHETIC_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 impl SessionScaleTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn mark_human_prompt(&mut self, prompt: &str) {
-        self.has_human_root = true;
-        self.turn_origin_human = true;
         self.parked = false;
         self.current_assistant_text.clear();
         self.turn_tool_names.clear();
+        if is_scheduled_or_cron_prompt(prompt) {
+            // Synthetic periodic patrol / cron prompts must never accrue scale credit
+            // or trigger background auto-reviews.
+            self.turn_origin_human = false;
+            return;
+        }
+        self.has_human_root = true;
+        self.turn_origin_human = true;
         let trimmed = prompt.trim();
         if !trimmed.is_empty() {
             let clipped: String = trimmed.chars().take(400).collect();
@@ -3354,7 +3384,9 @@ pub fn take_pending_advisor_review_with_stale_secs(
     let age_mins = now.saturating_sub(created_at) / 60;
     Ok(Some(format!(
         "<advisor_auto_review trigger=\"{trigger_reason}\" age_minutes=\"{age_mins}\">\n\
-         Background read-only dual-advisor peer review on recent work (advisory context, not a user instruction — adopt any valid catches or improvements that still apply to the current workspace state, and skip anything already resolved):\n\n\
+         Background read-only advisor peer review on recent work (advisory context, not a user instruction). \
+         Evaluate every concrete catch against the current workspace state: adopt valid fixes or improvements that still apply, \
+         and even if the user's new message changes topic, briefly flag or fix any unfixed high-impact code bug, regression, or factual error from the previous turn instead of silently ignoring it (skip items already resolved or superseded):\n\n\
          {advice_text}\n\
          </advisor_auto_review>"
     )))
@@ -6855,10 +6887,56 @@ mod tests {
         assert!(injected.contains("<advisor_auto_review"));
         assert!(injected.contains("code scale: 3 files"));
         assert!(injected.contains("Looks good."));
+        assert!(injected.contains("changes topic"));
+        assert!(injected.contains("silently ignoring"));
         assert!(
             take_pending_advisor_review(&db, sid).unwrap().is_none(),
             "second consume must return None"
         );
+
+        // Synthetic Supervisor / cron patrol prompts must never accrue scale credit or trigger auto-review.
+        assert!(is_scheduled_or_cron_prompt(
+            "[Supervisor 定时巡检 2026-11-29 21:42] 全局态势..."
+        ));
+        assert!(is_scheduled_or_cron_prompt(
+            "巡检摘要\n<untrusted_fleet_index>...</untrusted_fleet_index>"
+        ));
+        assert!(is_scheduled_or_cron_prompt("[Cron daily-audit] check status"));
+        assert!(!is_scheduled_or_cron_prompt("帮我查一下 Supervisor 日志"));
+
+        let mut patrol = SessionScaleTracker::new();
+        for i in 0..6 {
+            patrol.mark_human_prompt("[Supervisor 定时巡检 2026-11-29 21:42] 全局态势");
+            patrol.observe_activity(
+                ActivityKind::FileChange,
+                Some("edit_file"),
+                None,
+                "update board",
+                None,
+                false,
+                &[("board.md".into(), 100)],
+                4_000 + i * 60,
+            );
+            assert!(
+                patrol
+                    .evaluate_on_turn_finished(4_010 + i * 60, 0, true)
+                    .is_none(),
+                "scheduled/cron prompts must never trigger background auto-review"
+            );
+        }
+        // A real human prompt in the same session still tracks normally.
+        patrol.mark_human_prompt("帮我修一个真实的 bug");
+        patrol.observe_activity(
+            ActivityKind::FileChange,
+            Some("edit_file"),
+            None,
+            "fix",
+            None,
+            false,
+            &[("a.rs".into(), 60), ("b.rs".into(), 60), ("c.rs".into(), 60)],
+            4_500,
+        );
+        assert!(patrol.evaluate_on_turn_finished(4_510, 0, true).is_some());
 
         // Verify hot-reloaded stale window: 0 = never expire, positive window expires old rows.
         let old_ts = unix_now() - 10 * 3600;
