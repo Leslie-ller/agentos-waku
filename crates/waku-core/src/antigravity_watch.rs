@@ -8,8 +8,8 @@
 //! worker out-of-turn. Meanwhile, `agy --worker` writes every step and in-place
 //! status transition to `<GEMINI_HOME>/antigravity-acp/conversations/<sid>.db`.
 //!
-//! This watcher polls that SQLite trajectory strictly read-only (`?mode=ro` +
-//! `PRAGMA query_only = ON`, gated by `.db` + `.db-wal` stat stamps) and maps
+//! This watcher polls that SQLite trajectory strictly read-only (`SQLITE_OPEN_READ_ONLY`
+//! + `PRAGMA query_only = ON`, gated by `.db` + `.db-wal` stat stamps) and maps
 //! live background work and autonomous wakeup turns directly onto Waku's native
 //! `DriverEvent::BackgroundWork`, `TurnParked`, `TurnStarted`, `TextDelta`,
 //! `ReasoningDelta`, `Activity`, and `TurnFinished` events.
@@ -35,6 +35,10 @@ const POLL_IDLE: Duration = Duration::from_secs(3);
 const AUTONOMOUS_TOOL_GAP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STEP_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOG_TAIL_BYTES: usize = 16 * 1024;
+
+// `exa.cortex_pb.CortexStepType` wire values used when payload decoding is skipped.
+const STEP_TYPE_USER_INPUT: i32 = 14;
+const STEP_TYPE_PLANNER_RESPONSE: i32 = 15;
 
 // `exa.cortex_pb.CortexStepStatus` wire values (verified against CLI 1.5.7+).
 const STEP_STATUS_PENDING: i32 = 1;
@@ -789,11 +793,13 @@ fn read_steps_since(db: &Path, min_idx: i64) -> Vec<DecodedStep> {
         return Vec::new();
     };
     let Ok(mut stmt) = conn.prepare(
-        "SELECT idx, status, task_details, step_payload FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
+        "SELECT idx, status, task_details, \
+         CASE WHEN length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
+         FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
     ) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([min_idx], |r| {
+    let Ok(rows) = stmt.query_map(rusqlite::params![min_idx, MAX_STEP_PAYLOAD_BYTES as i64], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i32>(1).unwrap_or(0),
@@ -807,9 +813,6 @@ fn read_steps_since(db: &Path, min_idx: i64) -> Vec<DecodedStep> {
     for row in rows.flatten() {
         let (idx, status, td_col, payload) = row;
         let payload_bytes = payload.unwrap_or_default();
-        if payload_bytes.len() > MAX_STEP_PAYLOAD_BYTES {
-            continue;
-        }
         steps.push(decode_step(idx, status, td_col.as_deref(), &payload_bytes));
     }
     steps
@@ -1096,6 +1099,20 @@ fn extract_turn_failure(steps: &[DecodedStep], after_idx: i64) -> Option<(String
 /// autonomous turn.
 const ACP_STREAM_DRAIN_GRACE: Duration = Duration::from_millis(450);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ForegroundProgressProbe {
+    /// Deterministic fingerprint over foreground steps only (`idx > foreground_start_idx`,
+    /// excluding detached `TaskDetails`/`Subagent`). Changes when a new foreground step
+    /// appears or an active foreground step grows/changes status in place, while ignoring
+    /// background task writes in the same SQLite database.
+    pub foreground_fingerprint: Option<u64>,
+    /// True only when a foreground non-planner tool step is actively executing
+    /// (`RUNNING` or `WAITING`), not while merely `GENERATING`, `PENDING`, or `QUEUED`.
+    pub running_tool_step: bool,
+    /// True when an existing non-empty trajectory DB failed to open or query transiently.
+    pub db_read_error: bool,
+}
+
 #[derive(Debug)]
 pub struct ForegroundSettlement {
     pub has_live_detached_work: bool,
@@ -1290,6 +1307,122 @@ impl AntigravityTrajectoryWatcher {
             .lock()
             .map(|s| s.has_live_detached_work || s.autonomous_turn_open)
             .unwrap_or(false)
+    }
+
+    /// Disables the native-ACP wakeup stream assumption (used when the ACP
+    /// connection is permanently fenced after a stalled turn with live detached
+    /// background work so subsequent autonomous wakeups still stream from SQLite).
+    pub fn disable_native_acp_streams(&self) {
+        if let Ok(mut state) = self.shared.0.lock() {
+            state.native_acp_streams_wakeups = false;
+        }
+    }
+
+    /// Lightweight `(db, wal)` stat stamp used by the ACP stall watchdog to avoid
+    /// opening SQLite on every tick when nothing changed on disk.
+    pub fn db_stamp(&self) -> Option<((u64, u128), Option<(u64, u128)>)> {
+        db_stat_stamp(&self.db_path)
+    }
+
+    /// Probes ONLY the current foreground cascade (`idx > foreground_start_idx`) in
+    /// SQLite strictly read-only:
+    /// - Computes a fingerprint over foreground steps (excluding detached `TaskDetails`
+    ///   and active `Subagent` rows) so background work cannot mask a stalled foreground stream.
+    /// - Loads `step_payload` only for `RUNNING`/`WAITING` rows within the 4 MiB cap
+    ///   so long cascades with large completed tool outputs stay cheap to probe.
+    /// - Reports `running_tool_step = true` ONLY for foreground non-planner steps in
+    ///   `RUNNING` or `WAITING` status (never `GENERATING`/`PENDING`/`QUEUED`).
+    pub fn foreground_progress_probe(&self) -> ForegroundProgressProbe {
+        let foreground_start_idx = match self.shared.0.lock() {
+            Ok(state) => state.foreground_start_idx,
+            Err(_) => return ForegroundProgressProbe::default(),
+        };
+        if !self.db_path.is_file() {
+            return ForegroundProgressProbe::default();
+        }
+        let Some(conn) = open_readonly(&self.db_path) else {
+            let db_read_error = fs::metadata(&self.db_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            return ForegroundProgressProbe {
+                foreground_fingerprint: None,
+                running_tool_step: false,
+                db_read_error,
+            };
+        };
+        let min_idx = foreground_start_idx.saturating_add(1);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT idx, step_type, status, task_details, COALESCE(length(step_payload), 0), \
+             CASE WHEN status IN (2, 9) AND length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
+             FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
+        ) else {
+            return ForegroundProgressProbe {
+                foreground_fingerprint: None,
+                running_tool_step: false,
+                db_read_error: true,
+            };
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params![min_idx, MAX_STEP_PAYLOAD_BYTES as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i32>(1).unwrap_or(0),
+                r.get::<_, i32>(2).unwrap_or(0),
+                r.get::<_, Option<Vec<u8>>>(3).unwrap_or(None),
+                r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                r.get::<_, Option<Vec<u8>>>(5).unwrap_or(None),
+            ))
+        }) else {
+            return ForegroundProgressProbe {
+                foreground_fingerprint: None,
+                running_tool_step: false,
+                db_read_error: true,
+            };
+        };
+        // FNV-1a 64-bit hash over foreground steps only.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut saw_foreground_step = false;
+        let mut running_tool_step = false;
+        let mut mix = |v: u64| {
+            hash ^= v;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for row in rows {
+            let Ok((idx, step_type, status, td_col, payload_len, payload)) = row else {
+                return ForegroundProgressProbe {
+                    foreground_fingerprint: None,
+                    running_tool_step: false,
+                    db_read_error: true,
+                };
+            };
+            let payload_bytes = payload.unwrap_or_default();
+            let step = decode_step(idx, status, td_col.as_deref(), &payload_bytes);
+            if step.task_details.is_some() || step.subagent.is_some() {
+                continue;
+            }
+            saw_foreground_step = true;
+            mix(idx as u64);
+            mix(step.status as u64);
+            mix(payload_len);
+            let is_non_tool_step_type =
+                matches!(step_type, STEP_TYPE_USER_INPUT | STEP_TYPE_PLANNER_RESPONSE);
+            if !is_non_tool_step_type
+                && step.planner.is_none()
+                && step.system_message.is_none()
+                && step.error.is_none()
+                && matches!(step.status, STEP_STATUS_RUNNING | STEP_STATUS_WAITING)
+                && (step.tool_call.is_some()
+                    || !step.generic_args.is_empty()
+                    || (payload_bytes.is_empty() && payload_len <= MAX_STEP_PAYLOAD_BYTES as u64)
+                    || step.status == STEP_STATUS_RUNNING)
+            {
+                running_tool_step = true;
+            }
+        }
+        ForegroundProgressProbe {
+            foreground_fingerprint: saw_foreground_step.then_some(hash),
+            running_tool_step,
+            db_read_error: false,
+        }
     }
 
     pub fn refresh_now(&self) {
@@ -1998,5 +2131,143 @@ mod tests {
             extract_turn_failure(&[step_claude], 1).expect("claude failure");
         assert!(is_invalid_claude);
         assert!(msg_claude.contains("Could not process image"), "{msg_claude}");
+    }
+
+    #[test]
+    fn foreground_non_planner_step_check_distinguishes_tools_from_planner_and_detached_tasks() {
+        let dir = std::env::temp_dir().join(format!(
+            "waku-agy-watch-stall-probe-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sess-probe.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                task_details BLOB,
+                step_payload BLOB
+            );",
+        )
+        .unwrap();
+
+        // Step 0 (prior turn): detached background TaskDetails still RUNNING.
+        let mut td = Vec::new();
+        encode_field_str(1, "sess-probe/task-0", &mut td);
+        let mut step0 = Vec::new();
+        encode_field_varint(4, STEP_STATUS_RUNNING as u64, &mut step0);
+        encode_field_bytes(148, &td, &mut step0);
+        conn.execute(
+            "INSERT INTO steps (idx, status, task_details, step_payload) VALUES (0, ?1, ?2, ?3)",
+            rusqlite::params![STEP_STATUS_RUNNING, td, step0],
+        )
+        .unwrap();
+
+        let (events, _rx) = crate::driver::test_event_channel();
+        let watcher = AntigravityTrajectoryWatcher::start(dir.clone(), "sess-probe", events);
+        watcher.mark_foreground_start(); // foreground_start_idx = 0
+
+        // Step 1 (current turn): PlannerResponse in GENERATING — must NOT veto stall detection.
+        let mut planner = Vec::new();
+        encode_field_str(1, "partial text", &mut planner);
+        let mut step1 = Vec::new();
+        encode_field_varint(4, STEP_STATUS_GENERATING as u64, &mut step1);
+        encode_field_bytes(20, &planner, &mut step1);
+        conn.execute(
+            "INSERT INTO steps (idx, status, step_payload) VALUES (1, ?1, ?2)",
+            rusqlite::params![STEP_STATUS_GENERATING, step1],
+        )
+        .unwrap();
+        assert!(!watcher.foreground_progress_probe().running_tool_step);
+        let fp1 = watcher.foreground_progress_probe().foreground_fingerprint;
+        assert!(fp1.is_some());
+        assert!(watcher.db_stamp().is_some());
+
+        // Background task update in step 0 must NOT change the foreground fingerprint.
+        let mut td_updated = Vec::new();
+        encode_field_str(1, "sess-probe/task-0", &mut td_updated);
+        encode_field_str(3, "50% done", &mut td_updated);
+        let mut step0_updated = Vec::new();
+        encode_field_varint(4, STEP_STATUS_RUNNING as u64, &mut step0_updated);
+        encode_field_bytes(148, &td_updated, &mut step0_updated);
+        conn.execute(
+            "UPDATE steps SET task_details = ?1, step_payload = ?2 WHERE idx = 0",
+            rusqlite::params![td_updated, step0_updated],
+        )
+        .unwrap();
+        assert_eq!(
+            watcher.foreground_progress_probe().foreground_fingerprint,
+            fp1,
+            "detached background updates must not alter foreground fingerprint"
+        );
+
+        // Step 2 (current turn): tool step still GENERATING must NOT veto cancellation.
+        let mut step2_gen = Vec::new();
+        encode_field_varint(4, STEP_STATUS_GENERATING as u64, &mut step2_gen);
+        conn.execute(
+            "INSERT INTO steps (idx, status, step_payload) VALUES (2, ?1, ?2)",
+            rusqlite::params![STEP_STATUS_GENERATING, step2_gen],
+        )
+        .unwrap();
+        let probe_gen = watcher.foreground_progress_probe();
+        assert!(!probe_gen.running_tool_step);
+        assert_ne!(probe_gen.foreground_fingerprint, fp1);
+
+        // Step 2 transitions to RUNNING — MUST veto cancellation.
+        let mut step2_run = Vec::new();
+        encode_field_varint(4, STEP_STATUS_RUNNING as u64, &mut step2_run);
+        conn.execute(
+            "UPDATE steps SET status = ?1, step_payload = ?2 WHERE idx = 2",
+            rusqlite::params![STEP_STATUS_RUNNING, step2_run],
+        )
+        .unwrap();
+        assert!(watcher.foreground_progress_probe().running_tool_step);
+
+        // Once step 2 completes, veto clears.
+        let mut step2_done = Vec::new();
+        encode_field_varint(4, STEP_STATUS_DONE as u64, &mut step2_done);
+        conn.execute(
+            "UPDATE steps SET status = ?1, step_payload = ?2 WHERE idx = 2",
+            rusqlite::params![STEP_STATUS_DONE, step2_done],
+        )
+        .unwrap();
+        assert!(!watcher.foreground_progress_probe().running_tool_step);
+
+        // Oversized (>4 MB) foreground planner row (step_type = 15) must NOT veto
+        // the watchdog even while RUNNING, while oversized tool rows preserve status transitions.
+        let huge_payload = vec![0u8; MAX_STEP_PAYLOAD_BYTES + 16];
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, ?1, ?2, ?3)",
+            rusqlite::params![STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_RUNNING, huge_payload],
+        )
+        .unwrap();
+        assert!(
+            !watcher.foreground_progress_probe().running_tool_step,
+            "oversized planner row must not veto stall watchdog"
+        );
+        conn.execute(
+            "UPDATE steps SET step_type = 0 WHERE idx = 3",
+            [],
+        )
+        .unwrap();
+        let probe_huge_run = watcher.foreground_progress_probe();
+        assert!(probe_huge_run.running_tool_step);
+        conn.execute(
+            "UPDATE steps SET status = ?1 WHERE idx = 3",
+            rusqlite::params![STEP_STATUS_DONE],
+        )
+        .unwrap();
+        let probe_huge_done = watcher.foreground_progress_probe();
+        assert!(!probe_huge_done.running_tool_step);
+        assert_ne!(
+            probe_huge_done.foreground_fingerprint,
+            probe_huge_run.foreground_fingerprint
+        );
+
+        drop(watcher);
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -672,6 +672,8 @@ session.steer_rejected_plain: エージェントに追加の指示を送れま�
 session.agent_ran_out_of_context: このターンでエージェントのコンテキストが不足しました
 session.agent_declined_turn: エージェントはこのターンを辞退しました
 session.agent_stopped_reason: "エージェントが停止しました：%{reason}"
+session.antigravity_stream_stalled: "Antigravity の応答ストリームが停止しました（%{seconds}秒間更新なし）。ターンを中止しました。再試行または続行してください。"
+session.antigravity_stream_stalled_unresponsive: "Antigravity の応答ストリームが停止し（%{seconds}秒間更新なし）、キャンセルにも応答しませんでした。次のターンで再接続します。"
 
 errors.open_session: "そのタスクを開けませんでした：%{error}"
 errors.create_projectless_task: "~/.waku/projects 内にタスクを作成できませんでした：%{error}"

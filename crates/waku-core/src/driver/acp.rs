@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
@@ -393,6 +393,185 @@ impl PendingPrompts {
         self.0.remove(index);
         self.0.is_empty()
     }
+
+    fn drain_all(&mut self) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        self.0.clear();
+        true
+    }
+}
+
+/// Default Antigravity SSE mid-stream idle timeout (seconds) after visible
+/// answer text has started arriving. `agy acp` hardcodes a 10m0s SSE idle
+/// timeout, so silently half-open proxy/upstream connections otherwise freeze
+/// the UI for 10 full minutes.
+const DEFAULT_AGY_STREAM_STALL_SECS: u64 = 90;
+/// Default Antigravity idle timeout (seconds) while waiting for the model to
+/// emit its first visible answer chunk (covers high-effort thinking, silent
+/// backoff retries, and safety checks).
+const DEFAULT_AGY_WAIT_STALL_SECS: u64 = 180;
+/// Seconds to wait for `agy` to settle after sending `session/cancel` before
+/// locally failing the turn and retiring the wedged connection.
+const DEFAULT_AGY_STALL_CANCEL_GRACE_SECS: u64 = 15;
+const AGY_STALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum consecutive SQLite read errors allowed to defer a stall cancellation
+/// before proceeding anyway.
+const MAX_CONSECUTIVE_DB_ERROR_VETOES: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AntigravityStallConfig {
+    streaming_timeout: Option<Duration>,
+    waiting_timeout: Option<Duration>,
+    cancel_grace: Duration,
+    poll_interval: Duration,
+}
+
+impl AntigravityStallConfig {
+    fn from_env() -> Self {
+        Self {
+            streaming_timeout: parse_optional_secs_env(
+                "WAKU_AGY_STREAM_STALL_SECS",
+                DEFAULT_AGY_STREAM_STALL_SECS,
+            ),
+            waiting_timeout: parse_optional_secs_env(
+                "WAKU_AGY_WAIT_STALL_SECS",
+                DEFAULT_AGY_WAIT_STALL_SECS,
+            ),
+            cancel_grace: Duration::from_secs(
+                std::env::var("WAKU_AGY_STALL_CANCEL_GRACE_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|secs| *secs > 0)
+                    .unwrap_or(DEFAULT_AGY_STALL_CANCEL_GRACE_SECS),
+            ),
+            poll_interval: AGY_STALL_POLL_INTERVAL,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.streaming_timeout.is_some() || self.waiting_timeout.is_some()
+    }
+
+    fn timeout_for(&self, phase: AcpTurnPhase) -> Option<Duration> {
+        match phase {
+            AcpTurnPhase::Idle => None,
+            AcpTurnPhase::StreamingText => self.streaming_timeout,
+            AcpTurnPhase::WaitingForModel => self.waiting_timeout,
+        }
+    }
+}
+
+fn parse_optional_secs_env(name: &str, default_secs: u64) -> Option<Duration> {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(secs) => Some(Duration::from_secs(secs)),
+            Err(_) => Some(Duration::from_secs(default_secs)),
+        },
+        Err(_) => Some(Duration::from_secs(default_secs)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum AcpTurnPhase {
+    #[default]
+    Idle,
+    /// Prompt/steer/tool-completion sent; waiting for visible answer chunks
+    /// (also holds during thought-only output before visible answer text).
+    WaitingForModel,
+    /// At least one non-empty `agent_message_chunk` arrived in the current
+    /// model step with no tool call in flight.
+    StreamingText,
+}
+
+#[derive(Clone, Debug)]
+struct StallCancelState {
+    reason: String,
+    elapsed_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StallAction {
+    None,
+    /// Idle threshold reached; caller should verify SQLite non-planner veto
+    /// before issuing `CancelNotification`.
+    TriggerCancel { elapsed_secs: u64 },
+    /// `session/cancel` was already sent (by watchdog or user) and exceeded
+    /// `cancel_grace` without settling; caller must locally settle and fence
+    /// the wedged connection.
+    ForceSettleUnresponsive {
+        elapsed_secs: u64,
+        user_initiated: bool,
+    },
+}
+
+fn evaluate_antigravity_stall(
+    state: &mut AcpStreamState,
+    config: AntigravityStallConfig,
+    now: Instant,
+    has_pending_prompts: bool,
+    has_pending_blockers: bool,
+    current_fg_fingerprint: Option<u64>,
+) -> StallAction {
+    if !has_pending_prompts {
+        return StallAction::None;
+    }
+
+    // Check cancellation grace deadline BEFORE returning on `user_cancel_requested`,
+    // so clicking Stop on an already wedged worker still gets bounded recovery.
+    if let Some(deadline) = state.cancel_deadline {
+        if now >= deadline {
+            let (elapsed_secs, user_initiated) = match state.stall_cancel.as_ref() {
+                Some(cancel) if !state.user_cancel_requested => (cancel.elapsed_secs, false),
+                _ => (
+                    state
+                        .last_activity_at
+                        .map(|t| now.saturating_duration_since(t).as_secs().max(1))
+                        .unwrap_or(config.cancel_grace.as_secs().max(1)),
+                    true,
+                ),
+            };
+            return StallAction::ForceSettleUnresponsive {
+                elapsed_secs,
+                user_initiated,
+            };
+        }
+        return StallAction::None;
+    }
+
+    if state.user_cancel_requested {
+        return StallAction::None;
+    }
+
+    // Track ONLY foreground-scoped SQLite writes as progress so unrelated
+    // background tasks in the same DB cannot mask a stalled foreground stream.
+    if current_fg_fingerprint.is_some() && current_fg_fingerprint != state.last_fg_fingerprint {
+        state.last_fg_fingerprint = current_fg_fingerprint;
+        state.last_activity_at = Some(now);
+        state.db_error_vetoes = 0;
+        return StallAction::None;
+    }
+
+    // Never fire while waiting on user approval/input or while an ACP tool call is running.
+    if has_pending_blockers || !state.tools.is_empty() || state.unattributed_tool_active {
+        state.last_activity_at = Some(now);
+        state.db_error_vetoes = 0;
+        return StallAction::None;
+    }
+
+    let Some(threshold) = config.timeout_for(state.turn_phase) else {
+        return StallAction::None;
+    };
+    let last_activity = *state.last_activity_at.get_or_insert(now);
+    let elapsed = now.saturating_duration_since(last_activity);
+    if elapsed >= threshold {
+        return StallAction::TriggerCancel {
+            elapsed_secs: elapsed.as_secs().max(1),
+        };
+    }
+    StallAction::None
 }
 
 type PendingPromptRequests = Arc<Mutex<PendingPrompts>>;
@@ -499,7 +678,9 @@ async fn run_sdk_connection(
             {
                 let events = events.clone();
                 let pending_permissions = pending_permissions.clone();
+                let stream_state = stream_state.clone();
                 async move |request: RequestPermissionRequest, responder, _connection| {
+                    stream_state.lock().last_activity_at = Some(Instant::now());
                     handle_permission_request(
                         request,
                         responder,
@@ -515,7 +696,9 @@ async fn run_sdk_connection(
             {
                 let events = events.clone();
                 let pending = pending_user_inputs.clone();
+                let stream_state = stream_state.clone();
                 async move |request: UntypedMessage, responder, _connection| {
+                    stream_state.lock().last_activity_at = Some(Instant::now());
                     let kind = match request.method() {
                         "cursor/ask_question" => AcpUserInputKind::Cursor,
                         "_x.ai/ask_user_question" | "x.ai/ask_user_question" => {
@@ -685,9 +868,226 @@ async fn run_sdk_connection(
                 None
             };
 
-            while let Ok(command) = commands.recv().await {
+            let stall_config = AntigravityStallConfig::from_env();
+            let mut next_watchdog_tick: Option<Instant> = None;
+            enum LoopEvent {
+                Command(Result<CommandMessage, smol::channel::RecvError>),
+                WatchdogTick,
+            }
+
+            loop {
+                let watch_stall = provider == ProviderKind::Antigravity
+                    && stall_config.is_enabled()
+                    && !prompt_requests.lock().is_empty();
+                let event = if watch_stall {
+                    let deadline = *next_watchdog_tick
+                        .get_or_insert_with(|| Instant::now() + stall_config.poll_interval);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    smol::future::race(
+                        async { LoopEvent::Command(commands.recv().await) },
+                        async {
+                            smol::Timer::after(remaining).await;
+                            LoopEvent::WatchdogTick
+                        },
+                    )
+                    .await
+                } else {
+                    next_watchdog_tick = None;
+                    LoopEvent::Command(commands.recv().await)
+                };
+
+                let command = match event {
+                    LoopEvent::Command(Ok(command)) => command,
+                    LoopEvent::Command(Err(_)) => break,
+                    LoopEvent::WatchdogTick => {
+                        next_watchdog_tick = None;
+                        let now = Instant::now();
+                        // Only query SQLite foreground fingerprint when the on-disk
+                        // stat stamp changed, keeping idle ticks zero-DB-overhead.
+                        let current_fg_fingerprint = if let Some(watcher) = agy_watcher.as_ref() {
+                            let stamp = watcher.db_stamp();
+                            let stamp_changed = {
+                                let mut state = stream_state.lock();
+                                if stamp.is_some() && stamp != state.last_db_stamp {
+                                    state.last_db_stamp = stamp;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if stamp_changed {
+                                let probe_watcher = watcher.clone();
+                                smol::unblock(move || probe_watcher.foreground_progress_probe())
+                                    .await
+                                    .foreground_fingerprint
+                            } else {
+                                stream_state.lock().last_fg_fingerprint
+                            }
+                        } else {
+                            None
+                        };
+                        let action = {
+                            let has_pending_prompts = !prompt_requests.lock().is_empty();
+                            let has_pending_blockers = !pending_permissions.lock().is_empty()
+                                || !pending_user_inputs.lock().is_empty();
+                            let mut state = stream_state.lock();
+                            evaluate_antigravity_stall(
+                                &mut state,
+                                stall_config,
+                                now,
+                                has_pending_prompts,
+                                has_pending_blockers,
+                                current_fg_fingerprint,
+                            )
+                        };
+                        match action {
+                            StallAction::None => {}
+                            StallAction::TriggerCancel { elapsed_secs } => {
+                                if let Some(watcher) = agy_watcher.as_ref() {
+                                    let probe_watcher = watcher.clone();
+                                    let probe = smol::unblock(move || {
+                                        probe_watcher.foreground_progress_probe()
+                                    })
+                                    .await;
+                                    let mut state = stream_state.lock();
+                                    if probe.foreground_fingerprint.is_some()
+                                        && probe.foreground_fingerprint != state.last_fg_fingerprint
+                                    {
+                                        state.last_fg_fingerprint = probe.foreground_fingerprint;
+                                        state.last_activity_at = Some(Instant::now());
+                                        state.db_error_vetoes = 0;
+                                        continue;
+                                    }
+                                    if probe.running_tool_step {
+                                        // Preserve `turn_phase` across veto so disabling
+                                        // waiting_timeout cannot permanently exempt mid-stream stalls.
+                                        state.last_activity_at = Some(Instant::now());
+                                        state.db_error_vetoes = 0;
+                                        continue;
+                                    }
+                                    if probe.db_read_error
+                                        && state.db_error_vetoes < MAX_CONSECUTIVE_DB_ERROR_VETOES
+                                    {
+                                        state.db_error_vetoes += 1;
+                                        continue;
+                                    }
+                                }
+                                let should_cancel = {
+                                    let has_pending_prompts = !prompt_requests.lock().is_empty();
+                                    let has_pending_blockers =
+                                        !pending_permissions.lock().is_empty()
+                                            || !pending_user_inputs.lock().is_empty();
+                                    let mut state = stream_state.lock();
+                                    if has_pending_prompts
+                                        && !has_pending_blockers
+                                        && !state.user_cancel_requested
+                                        && state.stall_cancel.is_none()
+                                        && state.cancel_deadline.is_none()
+                                        && state.tools.is_empty()
+                                        && !state.unattributed_tool_active
+                                    {
+                                        let reason = tr!(
+                                            "session.antigravity_stream_stalled",
+                                            seconds = elapsed_secs
+                                        );
+                                        state.stall_cancel = Some(StallCancelState {
+                                            reason,
+                                            elapsed_secs,
+                                        });
+                                        state.cancel_deadline =
+                                            Some(Instant::now() + stall_config.cancel_grace);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if should_cancel {
+                                    let _ = connection.send_notification(CancelNotification::new(
+                                        session_id.clone(),
+                                    ));
+                                    cancel_pending_permissions(&pending_permissions);
+                                    cancel_pending_user_inputs(&pending_user_inputs);
+                                }
+                            }
+                            StallAction::ForceSettleUnresponsive {
+                                elapsed_secs,
+                                user_initiated,
+                            } => {
+                                if prompt_requests.lock().drain_all() {
+                                    // Fence off any late foreground chunks from the wedged turn.
+                                    suppress_session_updates.store(true, Ordering::Release);
+                                    let produced = {
+                                        let mut state = stream_state.lock();
+                                        let produced = state.produced_content;
+                                        state.stall_cancel = None;
+                                        state.cancel_deadline = None;
+                                        state.user_cancel_requested = false;
+                                        state.turn_phase = AcpTurnPhase::Idle;
+                                        state.last_activity_at = None;
+                                        state.unattributed_tool_active = false;
+                                        state.db_error_vetoes = 0;
+                                        state.connection_wedged = true;
+                                        produced
+                                    };
+                                    let settlement = agy_watcher.as_ref().map(|watcher| {
+                                        watcher.on_foreground_settled(produced, !user_initiated)
+                                    });
+                                    let has_live_detached = settlement
+                                        .as_ref()
+                                        .is_some_and(|s| s.has_live_detached_work);
+                                    if has_live_detached
+                                        && let Some(watcher) = agy_watcher.as_ref()
+                                    {
+                                        // Since foreground ACP updates are permanently fenced on
+                                        // this wedged connection, fall back to SQLite streaming
+                                        // for any subsequent autonomous wakeup turns.
+                                        watcher.disable_native_acp_streams();
+                                    }
+                                    if user_initiated {
+                                        let _ = events.send(DriverEvent::TurnFinished {
+                                            success: true,
+                                            summary: None,
+                                        });
+                                    } else {
+                                        let reason = settlement
+                                            .as_ref()
+                                            .filter(|s| s.is_invalid_media)
+                                            .and_then(|s| s.native_failure.clone())
+                                            .unwrap_or_else(|| {
+                                                tr!(
+                                                    "session.antigravity_stream_stalled_unresponsive",
+                                                    seconds = elapsed_secs
+                                                )
+                                            });
+                                        let _ = events.send(DriverEvent::Error(reason.clone()));
+                                        let _ = events.send(DriverEvent::TurnFinished {
+                                            success: false,
+                                            summary: Some(reason),
+                                        });
+                                    }
+                                    // Retire the wedged ACP process immediately unless detached
+                                    // background work is live (in which case foreground updates
+                                    // remain fenced and the next prompt forces a clean respawn).
+                                    if !has_live_detached {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
+
                 match command {
                     CommandMessage::Prompt(text) => {
+                        if stream_state.lock().connection_wedged {
+                            let reason = tr!(
+                                "session.antigravity_stream_stalled_unresponsive",
+                                seconds = stall_config.cancel_grace.as_secs().max(1)
+                            );
+                            let _ = events.send(DriverEvent::Error(reason));
+                            break;
+                        }
                         let text = fork_context
                             .take()
                             .map(|context| {
@@ -702,6 +1102,7 @@ async fn run_sdk_connection(
                             &connection,
                             &session_id,
                             text,
+                            false,
                             &prompt_requests,
                             &events,
                             provider,
@@ -720,6 +1121,35 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::Steer(text) => {
+                        let (wedged, cancel_in_flight) = {
+                            let state = stream_state.lock();
+                            (
+                                state.connection_wedged,
+                                state.stall_cancel.is_some()
+                                    || state.cancel_deadline.is_some()
+                                    || state.user_cancel_requested,
+                            )
+                        };
+                        if wedged {
+                            let _ = events.send(DriverEvent::SteerRejected {
+                                message: text,
+                                reason: format!(
+                                    "{} connection is reconnecting after a stalled turn.",
+                                    provider.display_name()
+                                ),
+                            });
+                            break;
+                        }
+                        if cancel_in_flight {
+                            let _ = events.send(DriverEvent::SteerRejected {
+                                message: text,
+                                reason: format!(
+                                    "{} is cancelling the current turn.",
+                                    provider.display_name()
+                                ),
+                            });
+                            continue;
+                        }
                         let parked_bg = agy_watcher
                             .as_ref()
                             .is_some_and(|watcher| watcher.has_live_detached_work());
@@ -740,6 +1170,7 @@ async fn run_sdk_connection(
                             &connection,
                             &session_id,
                             text.clone(),
+                            true,
                             &prompt_requests,
                             &events,
                             provider,
@@ -769,6 +1200,7 @@ async fn run_sdk_connection(
                     CommandMessage::RecoverCorruptMedia { after_idx } => {
                         if provider != ProviderKind::Antigravity
                             || !prompt_requests.lock().is_empty()
+                            || stream_state.lock().connection_wedged
                         {
                             continue;
                         }
@@ -908,6 +1340,18 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::Cancel => {
+                        {
+                            let mut state = stream_state.lock();
+                            state.user_cancel_requested = true;
+                            state.stall_cancel = None;
+                            // Preserve any earlier watchdog deadline, or start a fresh
+                            // grace window so manual Stop also recovers if `agy` is wedged.
+                            if !prompt_requests.lock().is_empty() {
+                                state
+                                    .cancel_deadline
+                                    .get_or_insert_with(|| Instant::now() + stall_config.cancel_grace);
+                            }
+                        }
                         let _ = connection
                             .send_notification(CancelNotification::new(session_id.clone()));
                         cancel_pending_permissions(&pending_permissions);
@@ -924,6 +1368,13 @@ async fn run_sdk_connection(
                                 )),
                             ));
                         }
+                        if pending_permissions.lock().is_empty()
+                            && pending_user_inputs.lock().is_empty()
+                        {
+                            let mut state = stream_state.lock();
+                            state.last_activity_at = Some(Instant::now());
+                            state.turn_phase = AcpTurnPhase::WaitingForModel;
+                        }
                     }
                     CommandMessage::RespondUserInput {
                         request_id,
@@ -939,6 +1390,13 @@ async fn run_sdk_connection(
                                 }
                             };
                             let _ = pending.responder.respond(response);
+                        }
+                        if pending_permissions.lock().is_empty()
+                            && pending_user_inputs.lock().is_empty()
+                        {
+                            let mut state = stream_state.lock();
+                            state.last_activity_at = Some(Instant::now());
+                            state.turn_phase = AcpTurnPhase::WaitingForModel;
                         }
                     }
                     CommandMessage::Options(options) => {
@@ -1655,6 +2113,7 @@ fn send_prompt(
     connection: &ConnectionTo<Agent>,
     session_id: &SessionId,
     text: String,
+    is_steer: bool,
     prompt_requests: &PendingPromptRequests,
     events: &DriverEventSender,
     provider: ProviderKind,
@@ -1665,7 +2124,27 @@ fn send_prompt(
     agy_watcher: Option<Arc<crate::antigravity_watch::AntigravityTrajectoryWatcher>>,
     command_tx: smol::channel::Sender<CommandMessage>,
 ) -> agent_client_protocol::Result<()> {
-    stream_state.lock().produced_content = false;
+    let is_fresh_turn = !is_steer || prompt_requests.lock().is_empty();
+    let initial_db_stamp = agy_watcher.as_ref().and_then(|w| w.db_stamp());
+    let initial_fg_fingerprint = agy_watcher
+        .as_ref()
+        .and_then(|w| w.foreground_progress_probe().foreground_fingerprint);
+    {
+        let mut state = stream_state.lock();
+        if is_fresh_turn {
+            state.produced_content = false;
+            state.tools.clear();
+            state.unattributed_tool_active = false;
+            state.stall_cancel = None;
+            state.cancel_deadline = None;
+            state.user_cancel_requested = false;
+            state.db_error_vetoes = 0;
+        }
+        state.turn_phase = AcpTurnPhase::WaitingForModel;
+        state.last_activity_at = Some(Instant::now());
+        state.last_db_stamp = initial_db_stamp;
+        state.last_fg_fingerprint = initial_fg_fingerprint;
+    }
     // Read before the turn runs, so the failure lookup cannot mistake an
     // earlier turn's record for this one's.
     let wire_offset = (provider == ProviderKind::Kimi)
@@ -1695,8 +2174,26 @@ fn send_prompt(
     let native_session_id = native_session_id.to_owned();
     let registered = sent.on_receiving_result(async move |result| {
         if settle_prompt_request(&callback_requests, &callback_request_id) {
-            let produced = stream_state.lock().produced_content;
-            let prompt_failed = result.is_err();
+            let (produced, stall_cancel, user_cancel) = {
+                let mut state = stream_state.lock();
+                let produced = state.produced_content;
+                let stall_cancel = state.stall_cancel.take();
+                let user_cancel = state.user_cancel_requested;
+                state.cancel_deadline = None;
+                state.user_cancel_requested = false;
+                state.turn_phase = AcpTurnPhase::Idle;
+                state.last_activity_at = None;
+                state.unattributed_tool_active = false;
+                state.db_error_vetoes = 0;
+                (produced, stall_cancel, user_cancel)
+            };
+            // Once the stall watchdog initiates cancel (and user didn't cancel),
+            // fail the turn regardless of stop_reason: some ACP workers reply
+            // `EndTurn` to `session/cancel` with truncated output.
+            let stall_failure = (!user_cancel)
+                .then(|| stall_cancel.map(|stall| stall.reason))
+                .flatten();
+            let prompt_failed = result.is_err() || stall_failure.is_some();
             let err_is_invalid_media = result
                 .as_ref()
                 .err()
@@ -1717,8 +2214,13 @@ fn send_prompt(
             let park_on_background = agy_settlement
                 .as_ref()
                 .is_some_and(|s| s.has_live_detached_work);
-            let success =
-                finish_prompt_with_park(result, native_failure, park_on_background, &callback_events);
+            let success = finish_prompt_with_stall(
+                result,
+                native_failure,
+                stall_failure,
+                park_on_background,
+                &callback_events,
+            );
             if provider == ProviderKind::Antigravity
                 && !park_on_background
                 && let Some(watcher) = agy_watcher.as_ref()
@@ -1836,6 +2338,38 @@ fn finish_prompt_with_park(
     park_on_background: bool,
     events: &impl DriverEventSink,
 ) -> bool {
+    finish_prompt_with_stall(result, native_failure, None, park_on_background, events)
+}
+
+fn finish_prompt_with_stall(
+    result: agent_client_protocol::Result<PromptResponse>,
+    native_failure: Option<String>,
+    stall_failure: Option<String>,
+    park_on_background: bool,
+    events: &impl DriverEventSink,
+) -> bool {
+    // Prefer confirmed INVALID_MEDIA diagnostics (AGE-173) over a generic stall
+    // cancellation message if both race during settlement.
+    if let Some(failure) = stall_failure {
+        let preferred = native_failure
+            .as_ref()
+            .filter(|msg| crate::antigravity_media::is_invalid_media_error_text(msg))
+            .cloned()
+            .or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .filter(|msg| crate::antigravity_media::is_invalid_media_error_text(msg))
+            })
+            .unwrap_or(failure);
+        let _ = events.send(DriverEvent::Error(preferred.clone()));
+        let _ = events.send(DriverEvent::TurnFinished {
+            success: false,
+            summary: Some(preferred),
+        });
+        return false;
+    }
     let response = match result {
         Ok(response) => response,
         Err(error) => {
@@ -2232,6 +2766,7 @@ fn handle_session_update(
     events: &impl DriverEventSink,
     state: &mut AcpStreamState,
 ) -> agent_client_protocol::Result<()> {
+    state.last_activity_at = Some(Instant::now());
     let update = serde_json::to_value(notification.update)?;
     let kind = update.get("sessionUpdate").and_then(Value::as_str);
     if provider == ProviderKind::Fx
@@ -2263,6 +2798,8 @@ fn handle_session_update(
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
             {
+                state.turn_phase = AcpTurnPhase::StreamingText;
+                state.unattributed_tool_active = false;
                 let _ = events.send(DriverEvent::TextDelta(text.to_owned()));
             }
         }
@@ -2272,6 +2809,7 @@ fn handle_session_update(
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
             {
+                state.unattributed_tool_active = false;
                 let _ = events.send(DriverEvent::ReasoningDelta(text.to_owned()));
             }
         }
@@ -2352,6 +2890,33 @@ struct AcpStreamState {
     /// ends having produced nothing is the shape a swallowed provider error
     /// takes, which is what makes a native failure worth looking up.
     produced_content: bool,
+    /// Current foreground phase for Antigravity stream-stall detection.
+    turn_phase: AcpTurnPhase,
+    /// Monotone timestamp of the most recent ACP notification, permission/input
+    /// interaction, prompt/steer, or SQLite trajectory write.
+    last_activity_at: Option<Instant>,
+    /// Last observed `(db, wal)` stat stamp used to avoid opening SQLite when
+    /// nothing changed on disk.
+    last_db_stamp: Option<((u64, u128), Option<(u64, u128)>)>,
+    /// Last observed foreground-only SQLite step fingerprint (excludes detached
+    /// background tasks so background writes cannot mask a stalled stream).
+    last_fg_fingerprint: Option<u64>,
+    /// Set when a non-terminal tool update arrives without a `toolCallId`,
+    /// preventing false stall cancellation until a completion or model chunk arrives.
+    unattributed_tool_active: bool,
+    /// Populated when the stall watchdog initiates `session/cancel`.
+    stall_cancel: Option<StallCancelState>,
+    /// Deadline by which an in-flight `session/cancel` (watchdog or user) must
+    /// settle before the driver force-settles locally and fences the connection.
+    cancel_deadline: Option<Instant>,
+    /// Populated when the user explicitly requests cancel (`CommandMessage::Cancel`),
+    /// ensuring user intent wins over any concurrent stall timeout.
+    user_cancel_requested: bool,
+    /// Bounded count of consecutive SQLite read errors allowed to defer cancellation.
+    db_error_vetoes: u8,
+    /// Set after force-settling an unresponsive worker so no new foreground prompts
+    /// are sent over the wedged connection.
+    connection_wedged: bool,
 }
 
 /// Pull the agent's explanation out of a permission request's tool call.
@@ -2459,8 +3024,15 @@ fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpS
         })
         .or_else(|| stored.map(|(_, title)| title))
         .unwrap_or_else(|| "Tool".to_owned());
-    if !complete && let Some(id) = id.as_ref() {
-        state.tools.insert(id.clone(), (kind, title.clone()));
+    if !complete {
+        if let Some(id) = id.as_ref() {
+            state.tools.insert(id.clone(), (kind, title.clone()));
+        } else {
+            state.unattributed_tool_active = true;
+        }
+    } else if state.tools.is_empty() {
+        state.unattributed_tool_active = false;
+        state.turn_phase = AcpTurnPhase::WaitingForModel;
     }
 
     let output = update
@@ -3786,5 +4358,245 @@ for raw in sys.stdin:
             ev,
             DriverEvent::TurnFinished { success: false, .. }
         )));
+    }
+
+    #[test]
+    fn antigravity_stall_watchdog_respects_phases_blockers_and_sqlite_activity() {
+        let cfg = AntigravityStallConfig {
+            streaming_timeout: Some(Duration::from_secs(90)),
+            waiting_timeout: Some(Duration::from_secs(180)),
+            cancel_grace: Duration::from_secs(15),
+            poll_interval: Duration::from_secs(2),
+        };
+        let t0 = Instant::now();
+        let mut state = AcpStreamState {
+            turn_phase: AcpTurnPhase::WaitingForModel,
+            last_activity_at: Some(t0),
+            last_fg_fingerprint: Some(1001),
+            ..Default::default()
+        };
+
+        // WaitingForModel does NOT fire at 95s (still within 180s).
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(95),
+                true,
+                false,
+                Some(1001),
+            ),
+            StallAction::None
+        );
+        // WaitingForModel fires at 180s.
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(180),
+                true,
+                false,
+                Some(1001),
+            ),
+            StallAction::TriggerCancel { elapsed_secs: 180 }
+        );
+
+        // Foreground SQLite fingerprint change counts as live progress and resets the clock.
+        state.turn_phase = AcpTurnPhase::StreamingText;
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(95),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::None
+        );
+        assert_eq!(state.last_activity_at, Some(t0 + Duration::from_secs(95)));
+
+        // After 90s of true silence in StreamingText with no tools/blockers, it triggers.
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(185),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::TriggerCancel { elapsed_secs: 90 }
+        );
+
+        // Active ACP tool or pending permission/user-input vetoes cancellation.
+        state
+            .tools
+            .insert("call_1".into(), (ActivityKind::Command, "run".into()));
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(300),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::None
+        );
+        state.tools.clear();
+        state.unattributed_tool_active = true;
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(450),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::None
+        );
+        state.unattributed_tool_active = false;
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                t0 + Duration::from_secs(600),
+                true,
+                true,
+                Some(2002),
+            ),
+            StallAction::None
+        );
+
+        // Stall cancel escalates to ForceSettleUnresponsive after cancel_grace.
+        let cancel_at = t0 + Duration::from_secs(1000);
+        state.stall_cancel = Some(StallCancelState {
+            reason: "stalled".into(),
+            elapsed_secs: 90,
+        });
+        state.cancel_deadline = Some(cancel_at + cfg.cancel_grace);
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                cancel_at + Duration::from_secs(14),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::None
+        );
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                cancel_at + Duration::from_secs(15),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::ForceSettleUnresponsive {
+                elapsed_secs: 90,
+                user_initiated: false,
+            }
+        );
+
+        // Clicking Stop while a wedged cancel is pending preserves the deadline and
+        // escalates cleanly as user_initiated instead of hanging forever.
+        state.user_cancel_requested = true;
+        state.stall_cancel = None;
+        assert_eq!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                cancel_at + Duration::from_secs(14),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::None
+        );
+        assert!(matches!(
+            evaluate_antigravity_stall(
+                &mut state,
+                cfg,
+                cancel_at + Duration::from_secs(15),
+                true,
+                false,
+                Some(2002),
+            ),
+            StallAction::ForceSettleUnresponsive {
+                user_initiated: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stall_cancel_overrides_cancelled_and_end_turn_while_preserving_user_cancel() {
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let reason = "Antigravity response stream stalled (no update for 90s).".to_owned();
+
+        // Watchdog-initiated cancel fails the turn even when the worker answers `Cancelled` or `EndTurn`.
+        for stop_reason in [StopReason::Cancelled, StopReason::EndTurn] {
+            assert!(!finish_prompt_with_stall(
+                Ok(PromptResponse::new(stop_reason)),
+                None,
+                Some(reason.clone()),
+                false,
+                &events,
+            ));
+            assert!(matches!(
+                event_rx.try_recv().unwrap(),
+                DriverEvent::Error(msg) if msg == reason
+            ));
+            assert!(matches!(
+                event_rx.try_recv().unwrap(),
+                DriverEvent::TurnFinished {
+                    success: false,
+                    summary: Some(summary)
+                } if summary == reason
+            ));
+        }
+
+        // Confirmed INVALID_MEDIA native failure takes precedence over generic stall cancellation.
+        let invalid_media =
+            "INVALID_MEDIA (error 2011): INVALID_ARGUMENT (code 400)".to_owned();
+        assert!(!finish_prompt_with_stall(
+            Ok(PromptResponse::new(StopReason::Cancelled)),
+            Some(invalid_media.clone()),
+            Some(reason),
+            false,
+            &events,
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::Error(msg) if msg == invalid_media
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(summary)
+            } if summary == invalid_media
+        ));
+
+        // User-initiated cancel (stall_failure = None) keeps StopReason::Cancelled => success: true.
+        assert!(finish_prompt_with_stall(
+            Ok(PromptResponse::new(StopReason::Cancelled)),
+            None,
+            None,
+            false,
+            &events,
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::TurnFinished {
+                success: true,
+                summary: None
+            }
+        ));
     }
 }
