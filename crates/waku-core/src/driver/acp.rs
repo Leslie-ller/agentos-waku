@@ -370,6 +370,10 @@ impl PendingPrompts {
         self.0.is_empty()
     }
 
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
     fn settle_request(&mut self, request_id: &RequestId) -> bool {
         let Some(index) = self
             .0
@@ -415,6 +419,18 @@ const DEFAULT_AGY_WAIT_STALL_SECS: u64 = 180;
 /// Seconds to wait for `agy` to settle after sending `session/cancel` before
 /// locally failing the turn and retiring the wedged connection.
 const DEFAULT_AGY_STALL_CANCEL_GRACE_SECS: u64 = 15;
+/// Default number of automatic retries per user turn when an Antigravity turn
+/// stalls before producing any output or running any tools and cancels cleanly.
+/// Set `WAKU_AGY_STALL_AUTO_RETRIES=0` to disable automatic retry.
+const DEFAULT_AGY_STALL_AUTO_RETRIES: u8 = 1;
+/// Default backoff (seconds) between a clean stall cancel and dispatching the
+/// automatic continuation prompt.
+const DEFAULT_AGY_STALL_RETRY_BACKOFF_SECS: u64 = 2;
+/// Synthetic continuation sent to Antigravity when SQLite confirms the user's
+/// original message is already persisted in the cascade trajectory.
+const AGY_STALL_RETRY_CONTINUATION_PROMPT: &str =
+    "(The previous response stream stalled before any output was produced and was cancelled. \
+     Please respond to the user's preceding message without repeating any completed actions.)";
 const AGY_STALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Maximum consecutive SQLite read errors allowed to defer a stall cancellation
 /// before proceeding anyway.
@@ -426,6 +442,8 @@ struct AntigravityStallConfig {
     waiting_timeout: Option<Duration>,
     cancel_grace: Duration,
     poll_interval: Duration,
+    max_auto_retries: u8,
+    retry_backoff: Duration,
 }
 
 impl AntigravityStallConfig {
@@ -447,6 +465,16 @@ impl AntigravityStallConfig {
                     .unwrap_or(DEFAULT_AGY_STALL_CANCEL_GRACE_SECS),
             ),
             poll_interval: AGY_STALL_POLL_INTERVAL,
+            max_auto_retries: std::env::var("WAKU_AGY_STALL_AUTO_RETRIES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(DEFAULT_AGY_STALL_AUTO_RETRIES),
+            retry_backoff: Duration::from_secs(
+                std::env::var("WAKU_AGY_STALL_RETRY_BACKOFF_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(DEFAULT_AGY_STALL_RETRY_BACKOFF_SECS),
+            ),
         }
     }
 
@@ -486,10 +514,115 @@ enum AcpTurnPhase {
     StreamingText,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct StallCancelState {
     reason: String,
     elapsed_secs: u64,
+    single_pending_request: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingStallRetry {
+    turn_id: u64,
+    due_at: Instant,
+    prompt_text: String,
+    failure_reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptDispatchMode {
+    UserTurn,
+    Steer,
+    StallAutoRetry,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StallRetryInput<'a> {
+    provider: ProviderKind,
+    stall_cancel: Option<&'a StallCancelState>,
+    user_cancel: bool,
+    retries_used: u8,
+    max_auto_retries: u8,
+    produced_content: bool,
+    turn_tools_seen: bool,
+    response_ok_retryable_stop: bool,
+    native_failure_present: bool,
+    has_live_detached_work: bool,
+    sql_db_readable: Option<bool>,
+    sql_has_user_input: bool,
+    sql_has_tool_or_planner_output: bool,
+    original_prompt: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum StallRetryDecision {
+    Retry {
+        next_attempt: u8,
+        prompt_text: String,
+        elapsed_secs: u64,
+    },
+    DoNotRetry,
+}
+
+fn decide_stall_retry(input: &StallRetryInput<'_>) -> StallRetryDecision {
+    if input.provider != ProviderKind::Antigravity {
+        return StallRetryDecision::DoNotRetry;
+    }
+    let Some(stall) = input.stall_cancel else {
+        return StallRetryDecision::DoNotRetry;
+    };
+    if input.user_cancel
+        || !stall.single_pending_request
+        || input.max_auto_retries == 0
+        || input.retries_used >= input.max_auto_retries
+        || input.produced_content
+        || input.turn_tools_seen
+        || !input.response_ok_retryable_stop
+        || input.native_failure_present
+        || input.has_live_detached_work
+        || input.sql_has_tool_or_planner_output
+    {
+        return StallRetryDecision::DoNotRetry;
+    }
+    if input.sql_db_readable != Some(true) {
+        return StallRetryDecision::DoNotRetry;
+    }
+    let prompt_text = if input.sql_has_user_input {
+        AGY_STALL_RETRY_CONTINUATION_PROMPT.to_owned()
+    } else if let Some(original) = input.original_prompt.filter(|s| !s.is_empty()) {
+        original.to_owned()
+    } else {
+        return StallRetryDecision::DoNotRetry;
+    };
+    StallRetryDecision::Retry {
+        next_attempt: input.retries_used.saturating_add(1),
+        prompt_text,
+        elapsed_secs: stall.elapsed_secs,
+    }
+}
+
+fn complete_active_retry_activity(state: &mut AcpStreamState, events: &impl DriverEventSink) {
+    if let Some((id, title)) = state.active_retry_activity.take() {
+        let _ = events.send(DriverEvent::Activity {
+            id: Some(id),
+            kind: ActivityKind::Tool,
+            title,
+            detail: None,
+            complete: true,
+        });
+    }
+}
+
+fn format_stall_failure_reason(elapsed_secs: u64, retries_used: u8) -> String {
+    if retries_used > 0 {
+        tr!(
+            "session.antigravity_stream_stalled_after_retries",
+            seconds = elapsed_secs,
+            retries = retries_used
+        )
+    } else {
+        tr!("session.antigravity_stream_stalled", seconds = elapsed_secs)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -617,6 +750,9 @@ async fn run_sdk_connection(
                 let agy_watcher_slot = agy_watcher_slot.clone();
                 async move |notification: SessionNotification, _connection| {
                     if !suppress_session_updates.load(Ordering::Acquire) {
+                        if stream_state.lock().pending_stall_retry.is_some() {
+                            return Ok(());
+                        }
                         if provider == ProviderKind::Antigravity
                             && let Some(watcher) = agy_watcher_slot.lock().clone()
                             && let Ok(update) = serde_json::to_value(&notification.update)
@@ -636,12 +772,11 @@ async fn run_sdk_connection(
                                 watcher.note_acp_autonomous_update(false);
                             }
                         }
-                        handle_session_update(
-                            provider,
-                            notification,
-                            &events,
-                            &mut stream_state.lock(),
-                        )?;
+                        let mut state = stream_state.lock();
+                        if state.pending_stall_retry.is_some() {
+                            return Ok(());
+                        }
+                        handle_session_update(provider, notification, &events, &mut state)?;
                     }
                     Ok(())
                 }
@@ -680,7 +815,17 @@ async fn run_sdk_connection(
                 let pending_permissions = pending_permissions.clone();
                 let stream_state = stream_state.clone();
                 async move |request: RequestPermissionRequest, responder, _connection| {
-                    stream_state.lock().last_activity_at = Some(Instant::now());
+                    {
+                        let mut state = stream_state.lock();
+                        if state.pending_stall_retry.is_some() || state.settling_turn_id.is_some() {
+                            drop(state);
+                            let _ = responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled,
+                            ));
+                            return Ok(());
+                        }
+                        state.last_activity_at = Some(Instant::now());
+                    }
                     handle_permission_request(
                         request,
                         responder,
@@ -698,7 +843,6 @@ async fn run_sdk_connection(
                 let pending = pending_user_inputs.clone();
                 let stream_state = stream_state.clone();
                 async move |request: UntypedMessage, responder, _connection| {
-                    stream_state.lock().last_activity_at = Some(Instant::now());
                     let kind = match request.method() {
                         "cursor/ask_question" => AcpUserInputKind::Cursor,
                         "_x.ai/ask_user_question" | "x.ai/ask_user_question" => {
@@ -711,6 +855,15 @@ async fn run_sdk_connection(
                             });
                         }
                     };
+                    {
+                        let mut state = stream_state.lock();
+                        if state.pending_stall_retry.is_some() || state.settling_turn_id.is_some() {
+                            drop(state);
+                            responder.respond(cancelled_user_input_response(kind))?;
+                            return Ok(Handled::Yes);
+                        }
+                        state.last_activity_at = Some(Instant::now());
+                    }
                     let request_id = responder.id().to_string();
                     let params = match kind {
                         AcpUserInputKind::Cursor => request.params().clone(),
@@ -869,13 +1022,21 @@ async fn run_sdk_connection(
             };
 
             let stall_config = AntigravityStallConfig::from_env();
+            let (retry_wake_tx, retry_wake_rx) = smol::channel::unbounded::<()>();
             let mut next_watchdog_tick: Option<Instant> = None;
             enum LoopEvent {
                 Command(Result<CommandMessage, smol::channel::RecvError>),
+                RetryWake,
                 WatchdogTick,
+                RetryDue,
             }
 
             loop {
+                let pending_retry_due = stream_state
+                    .lock()
+                    .pending_stall_retry
+                    .as_ref()
+                    .map(|retry| retry.due_at);
                 let watch_stall = provider == ProviderKind::Antigravity
                     && stall_config.is_enabled()
                     && !prompt_requests.lock().is_empty();
@@ -884,21 +1045,163 @@ async fn run_sdk_connection(
                         .get_or_insert_with(|| Instant::now() + stall_config.poll_interval);
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     smol::future::race(
-                        async { LoopEvent::Command(commands.recv().await) },
+                        smol::future::race(
+                            async { LoopEvent::Command(commands.recv().await) },
+                            async {
+                                let _ = retry_wake_rx.recv().await;
+                                LoopEvent::RetryWake
+                            },
+                        ),
                         async {
                             smol::Timer::after(remaining).await;
                             LoopEvent::WatchdogTick
                         },
                     )
                     .await
+                } else if let Some(retry_due) = pending_retry_due {
+                    next_watchdog_tick = None;
+                    let remaining = retry_due.saturating_duration_since(Instant::now());
+                    smol::future::race(
+                        smol::future::race(
+                            async { LoopEvent::Command(commands.recv().await) },
+                            async {
+                                let _ = retry_wake_rx.recv().await;
+                                LoopEvent::RetryWake
+                            },
+                        ),
+                        async {
+                            smol::Timer::after(remaining).await;
+                            LoopEvent::RetryDue
+                        },
+                    )
+                    .await
                 } else {
                     next_watchdog_tick = None;
-                    LoopEvent::Command(commands.recv().await)
+                    smol::future::race(
+                        async { LoopEvent::Command(commands.recv().await) },
+                        async {
+                            let _ = retry_wake_rx.recv().await;
+                            LoopEvent::RetryWake
+                        },
+                    )
+                    .await
                 };
 
                 let command = match event {
                     LoopEvent::Command(Ok(command)) => command,
                     LoopEvent::Command(Err(_)) => break,
+                    LoopEvent::RetryWake => continue,
+                    LoopEvent::RetryDue => {
+                        // Already-queued user commands (Cancel, Steer, Prompt, Shutdown)
+                        // always take precedence over dispatching a synthetic retry.
+                        if let Ok(command) = commands.try_recv() {
+                            command
+                        } else {
+                            enum RetryDueOutcome {
+                                Dispatch(PendingStallRetry),
+                                Abort {
+                                    user_cancelled: bool,
+                                    produced: bool,
+                                    failure_reason: String,
+                                },
+                                None,
+                            }
+                            let outcome = {
+                                let has_pending_prompts = !prompt_requests.lock().is_empty();
+                                let has_pending_blockers = !pending_permissions.lock().is_empty()
+                                    || !pending_user_inputs.lock().is_empty();
+                                let mut state = stream_state.lock();
+                                let Some(retry) = state.pending_stall_retry.take() else {
+                                    continue;
+                                };
+                                let eligible = retry.turn_id == state.turn_id
+                                    && !state.user_cancel_requested
+                                    && !state.connection_wedged
+                                    && !state.turn_produced_content
+                                    && !state.turn_tools_seen
+                                    && !has_pending_prompts
+                                    && !has_pending_blockers;
+                                if eligible {
+                                    RetryDueOutcome::Dispatch(retry)
+                                } else {
+                                    complete_active_retry_activity(&mut state, &events);
+                                    let user_cancelled = state.user_cancel_requested;
+                                    state.user_cancel_requested = false;
+                                    if !has_pending_prompts {
+                                        RetryDueOutcome::Abort {
+                                            user_cancelled,
+                                            produced: state.turn_produced_content,
+                                            failure_reason: retry.failure_reason,
+                                        }
+                                    } else {
+                                        RetryDueOutcome::None
+                                    }
+                                }
+                            };
+                            let retry = match outcome {
+                                RetryDueOutcome::Dispatch(retry) => retry,
+                                RetryDueOutcome::Abort {
+                                    user_cancelled,
+                                    produced,
+                                    failure_reason,
+                                } => {
+                                    if let Some(watcher) = agy_watcher.as_ref() {
+                                        watcher.on_foreground_settled(produced, !user_cancelled);
+                                    }
+                                    if user_cancelled {
+                                        let _ = events.send(DriverEvent::TurnFinished {
+                                            success: true,
+                                            summary: None,
+                                        });
+                                    } else {
+                                        let _ = events.send(DriverEvent::Error(
+                                            failure_reason.clone(),
+                                        ));
+                                        let _ = events.send(DriverEvent::TurnFinished {
+                                            success: false,
+                                            summary: Some(failure_reason),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                RetryDueOutcome::None => continue,
+                            };
+                            if let Some(watcher) = agy_watcher.as_ref() {
+                                watcher.mark_foreground_start();
+                            }
+                            if let Err(error) = send_prompt(
+                                &connection,
+                                &session_id,
+                                retry.prompt_text,
+                                PromptDispatchMode::StallAutoRetry,
+                                &prompt_requests,
+                                &events,
+                                provider,
+                                &native_session_id,
+                                grok_title_home.clone(),
+                                title_refresh.clone(),
+                                stream_state.clone(),
+                                agy_watcher.clone(),
+                                command_tx.clone(),
+                                stall_config,
+                                retry_wake_tx.clone(),
+                            ) {
+                                let mut state = stream_state.lock();
+                                complete_active_retry_activity(&mut state, &events);
+                                drop(state);
+                                if let Some(watcher) = agy_watcher.as_ref() {
+                                    watcher.on_foreground_settled(false, true);
+                                }
+                                let detail = error.to_string();
+                                let _ = events.send(DriverEvent::Error(detail.clone()));
+                                let _ = events.send(DriverEvent::TurnFinished {
+                                    success: false,
+                                    summary: Some(detail),
+                                });
+                            }
+                            continue;
+                        }
+                    }
                     LoopEvent::WatchdogTick => {
                         next_watchdog_tick = None;
                         let now = Instant::now();
@@ -973,7 +1276,8 @@ async fn run_sdk_connection(
                                     }
                                 }
                                 let should_cancel = {
-                                    let has_pending_prompts = !prompt_requests.lock().is_empty();
+                                    let pending_count = prompt_requests.lock().len();
+                                    let has_pending_prompts = pending_count > 0;
                                     let has_pending_blockers =
                                         !pending_permissions.lock().is_empty()
                                             || !pending_user_inputs.lock().is_empty();
@@ -986,13 +1290,14 @@ async fn run_sdk_connection(
                                         && state.tools.is_empty()
                                         && !state.unattributed_tool_active
                                     {
-                                        let reason = tr!(
-                                            "session.antigravity_stream_stalled",
-                                            seconds = elapsed_secs
+                                        let reason = format_stall_failure_reason(
+                                            elapsed_secs,
+                                            state.turn_stall_retries_used,
                                         );
                                         state.stall_cancel = Some(StallCancelState {
                                             reason,
                                             elapsed_secs,
+                                            single_pending_request: pending_count == 1,
                                         });
                                         state.cancel_deadline =
                                             Some(Instant::now() + stall_config.cancel_grace);
@@ -1020,6 +1325,9 @@ async fn run_sdk_connection(
                                         let mut state = stream_state.lock();
                                         let produced = state.produced_content;
                                         state.stall_cancel = None;
+                                        state.pending_stall_retry = None;
+                                        state.settling_turn_id = None;
+                                        complete_active_retry_activity(&mut state, &events);
                                         state.cancel_deadline = None;
                                         state.user_cancel_requested = false;
                                         state.turn_phase = AcpTurnPhase::Idle;
@@ -1088,6 +1396,24 @@ async fn run_sdk_connection(
                             let _ = events.send(DriverEvent::Error(reason));
                             break;
                         }
+                        let superseded_open_turn = {
+                            let mut state = stream_state.lock();
+                            let had_retry = state.pending_stall_retry.take().is_some();
+                            let had_settling = state.settling_turn_id.take().is_some();
+                            if had_retry || had_settling {
+                                complete_active_retry_activity(&mut state, &events);
+                            }
+                            (had_retry || had_settling, state.turn_produced_content)
+                        };
+                        if superseded_open_turn.0 {
+                            if let Some(watcher) = agy_watcher.as_ref() {
+                                watcher.on_foreground_settled(superseded_open_turn.1, false);
+                            }
+                            let _ = events.send(DriverEvent::TurnFinished {
+                                success: true,
+                                summary: None,
+                            });
+                        }
                         let text = fork_context
                             .take()
                             .map(|context| {
@@ -1102,7 +1428,7 @@ async fn run_sdk_connection(
                             &connection,
                             &session_id,
                             text,
-                            false,
+                            PromptDispatchMode::UserTurn,
                             &prompt_requests,
                             &events,
                             provider,
@@ -1112,6 +1438,8 @@ async fn run_sdk_connection(
                             stream_state.clone(),
                             agy_watcher.clone(),
                             command_tx.clone(),
+                            stall_config,
+                            retry_wake_tx.clone(),
                         ) {
                             let _ = events.send(DriverEvent::Error(error.to_string()));
                             let _ = events.send(DriverEvent::TurnFinished {
@@ -1121,14 +1449,23 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::Steer(text) => {
-                        let (wedged, cancel_in_flight) = {
-                            let state = stream_state.lock();
-                            (
-                                state.connection_wedged,
-                                state.stall_cancel.is_some()
-                                    || state.cancel_deadline.is_some()
-                                    || state.user_cancel_requested,
-                            )
+                        let (wedged, cancel_in_flight, had_pending_retry, prev_produced) = {
+                            let mut state = stream_state.lock();
+                            if state.connection_wedged {
+                                (true, false, false, false)
+                            } else if state.stall_cancel.is_some()
+                                || state.cancel_deadline.is_some()
+                                || state.user_cancel_requested
+                                || state.settling_turn_id.is_some()
+                            {
+                                (false, true, false, false)
+                            } else {
+                                let had_retry = state.pending_stall_retry.take().is_some();
+                                if had_retry {
+                                    complete_active_retry_activity(&mut state, &events);
+                                }
+                                (false, false, had_retry, state.turn_produced_content)
+                            }
                         };
                         if wedged {
                             let _ = events.send(DriverEvent::SteerRejected {
@@ -1153,7 +1490,7 @@ async fn run_sdk_connection(
                         let parked_bg = agy_watcher
                             .as_ref()
                             .is_some_and(|watcher| watcher.has_live_detached_work());
-                        if prompt_requests.lock().is_empty() && !parked_bg {
+                        if !had_pending_retry && prompt_requests.lock().is_empty() && !parked_bg {
                             let _ = events.send(DriverEvent::SteerRejected {
                                 message: text,
                                 reason: format!(
@@ -1170,7 +1507,7 @@ async fn run_sdk_connection(
                             &connection,
                             &session_id,
                             text.clone(),
-                            true,
+                            PromptDispatchMode::Steer,
                             &prompt_requests,
                             &events,
                             provider,
@@ -1180,15 +1517,27 @@ async fn run_sdk_connection(
                             stream_state.clone(),
                             agy_watcher.clone(),
                             command_tx.clone(),
+                            stall_config,
+                            retry_wake_tx.clone(),
                         ) {
                             Ok(()) => {
                                 let _ = events.send(DriverEvent::SteerAccepted { message: text });
                             }
                             Err(error) => {
+                                let detail = error.to_string();
                                 let _ = events.send(DriverEvent::SteerRejected {
                                     message: text,
-                                    reason: error.to_string(),
+                                    reason: detail.clone(),
                                 });
+                                if had_pending_retry {
+                                    if let Some(watcher) = agy_watcher.as_ref() {
+                                        watcher.on_foreground_settled(prev_produced, true);
+                                    }
+                                    let _ = events.send(DriverEvent::TurnFinished {
+                                        success: false,
+                                        summary: Some(detail),
+                                    });
+                                }
                             }
                         }
                     }
@@ -1198,9 +1547,15 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::RecoverCorruptMedia { after_idx } => {
+                        let busy_or_wedged = {
+                            let state = stream_state.lock();
+                            state.connection_wedged
+                                || state.pending_stall_retry.is_some()
+                                || state.settling_turn_id.is_some()
+                        };
                         if provider != ProviderKind::Antigravity
                             || !prompt_requests.lock().is_empty()
-                            || stream_state.lock().connection_wedged
+                            || busy_or_wedged
                         {
                             continue;
                         }
@@ -1340,22 +1695,40 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::Cancel => {
-                        {
+                        let (had_in_flight, cancelled_pending_retry, prev_produced) = {
                             let mut state = stream_state.lock();
                             state.user_cancel_requested = true;
                             state.stall_cancel = None;
+                            let had_retry = state.pending_stall_retry.take().is_some();
+                            if had_retry {
+                                complete_active_retry_activity(&mut state, &events);
+                            }
                             // Preserve any earlier watchdog deadline, or start a fresh
                             // grace window so manual Stop also recovers if `agy` is wedged.
-                            if !prompt_requests.lock().is_empty() {
+                            let had_in_flight = !prompt_requests.lock().is_empty();
+                            if had_in_flight {
                                 state
                                     .cancel_deadline
                                     .get_or_insert_with(|| Instant::now() + stall_config.cancel_grace);
                             }
+                            (had_in_flight, had_retry, state.turn_produced_content)
+                        };
+                        if had_in_flight {
+                            let _ = connection
+                                .send_notification(CancelNotification::new(session_id.clone()));
                         }
-                        let _ = connection
-                            .send_notification(CancelNotification::new(session_id.clone()));
                         cancel_pending_permissions(&pending_permissions);
                         cancel_pending_user_inputs(&pending_user_inputs);
+                        if cancelled_pending_retry && !had_in_flight {
+                            stream_state.lock().user_cancel_requested = false;
+                            if let Some(watcher) = agy_watcher.as_ref() {
+                                watcher.on_foreground_settled(prev_produced, false);
+                            }
+                            let _ = events.send(DriverEvent::TurnFinished {
+                                success: true,
+                                summary: None,
+                            });
+                        }
                     }
                     CommandMessage::Respond {
                         request_id,
@@ -2113,7 +2486,7 @@ fn send_prompt(
     connection: &ConnectionTo<Agent>,
     session_id: &SessionId,
     text: String,
-    is_steer: bool,
+    dispatch_mode: PromptDispatchMode,
     prompt_requests: &PendingPromptRequests,
     events: &DriverEventSender,
     provider: ProviderKind,
@@ -2123,14 +2496,36 @@ fn send_prompt(
     stream_state: Arc<Mutex<AcpStreamState>>,
     agy_watcher: Option<Arc<crate::antigravity_watch::AntigravityTrajectoryWatcher>>,
     command_tx: smol::channel::Sender<CommandMessage>,
+    stall_config: AntigravityStallConfig,
+    retry_wake: smol::channel::Sender<()>,
 ) -> agent_client_protocol::Result<()> {
-    let is_fresh_turn = !is_steer || prompt_requests.lock().is_empty();
+    let is_fresh_turn = dispatch_mode != PromptDispatchMode::Steer
+        || prompt_requests.lock().is_empty();
     let initial_db_stamp = agy_watcher.as_ref().and_then(|w| w.db_stamp());
     let initial_fg_fingerprint = agy_watcher
         .as_ref()
         .and_then(|w| w.foreground_progress_probe().foreground_fingerprint);
     {
         let mut state = stream_state.lock();
+        match dispatch_mode {
+            PromptDispatchMode::UserTurn => {
+                state.turn_id = state.turn_id.wrapping_add(1);
+                state.turn_stall_retries_used = 0;
+                state.turn_tools_seen = false;
+                state.turn_produced_content = false;
+                state.turn_user_input_persisted = false;
+                state.turn_original_prompt = Some(text.clone());
+                state.pending_stall_retry = None;
+                state.settling_turn_id = None;
+                state.active_retry_activity = None;
+            }
+            PromptDispatchMode::StallAutoRetry => {
+                state.settling_turn_id = None;
+            }
+            PromptDispatchMode::Steer => {
+                state.turn_original_prompt = Some(text.clone());
+            }
+        }
         if is_fresh_turn {
             state.produced_content = false;
             state.tools.clear();
@@ -2173,24 +2568,179 @@ fn send_prompt(
     let callback_events = events.clone();
     let native_session_id = native_session_id.to_owned();
     let registered = sent.on_receiving_result(async move |result| {
-        if settle_prompt_request(&callback_requests, &callback_request_id) {
-            let (produced, stall_cancel, user_cancel) = {
-                let mut state = stream_state.lock();
+        // Atomically drain the settled prompt and mark `settling_turn_id` under
+        // `stream_state` lock first (consistent with `CommandMessage::Cancel` lock
+        // order: `stream_state` -> `prompt_requests`), closing the race window
+        // while SQLite inspection runs off-executor.
+        let settled = {
+            let mut state = stream_state.lock();
+            if settle_prompt_request(&callback_requests, &callback_request_id) {
                 let produced = state.produced_content;
+                let turn_produced_content = state.turn_produced_content;
+                let turn_tools_seen = state.turn_tools_seen;
+                let retries_used = state.turn_stall_retries_used;
+                let user_input_persisted = state.turn_user_input_persisted;
                 let stall_cancel = state.stall_cancel.take();
                 let user_cancel = state.user_cancel_requested;
+                let turn_id = state.turn_id;
+                let original_prompt = state.turn_original_prompt.clone();
+                state.settling_turn_id = Some(turn_id);
                 state.cancel_deadline = None;
                 state.user_cancel_requested = false;
                 state.turn_phase = AcpTurnPhase::Idle;
                 state.last_activity_at = None;
                 state.unattributed_tool_active = false;
                 state.db_error_vetoes = 0;
-                (produced, stall_cancel, user_cancel)
+                Some((
+                    turn_id,
+                    produced,
+                    turn_produced_content,
+                    turn_tools_seen,
+                    retries_used,
+                    user_input_persisted,
+                    stall_cancel,
+                    user_cancel,
+                    original_prompt,
+                ))
+            } else {
+                None
+            }
+        };
+
+        if let Some((
+            turn_id,
+            produced,
+            turn_produced_content,
+            turn_tools_seen,
+            retries_used,
+            user_input_persisted,
+            stall_cancel,
+            user_cancel,
+            original_prompt,
+        )) = settled
+        {
+            if provider == ProviderKind::Antigravity && stall_cancel.is_some() && !user_cancel {
+                let response_ok_retryable_stop = matches!(
+                    &result,
+                    Ok(resp) if matches!(resp.stop_reason, StopReason::Cancelled | StopReason::EndTurn)
+                );
+                let inspection = match agy_watcher.as_ref() {
+                    Some(watcher) => {
+                        let inspect_watcher = watcher.clone();
+                        Some(
+                            smol::unblock(move || inspect_watcher.inspect_foreground_attempt())
+                                .await,
+                        )
+                    }
+                    None => None,
+                };
+                let sql_has_user_input = user_input_persisted
+                    || inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.has_user_input_step);
+                let decision = decide_stall_retry(&StallRetryInput {
+                    provider,
+                    stall_cancel: stall_cancel.as_ref(),
+                    user_cancel,
+                    retries_used,
+                    max_auto_retries: stall_config.max_auto_retries,
+                    produced_content: produced || turn_produced_content,
+                    turn_tools_seen,
+                    response_ok_retryable_stop,
+                    native_failure_present: inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.native_failure.is_some()),
+                    has_live_detached_work: inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.has_live_detached_work),
+                    sql_db_readable: inspection.as_ref().map(|insp| insp.db_readable),
+                    sql_has_user_input,
+                    sql_has_tool_or_planner_output: inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.has_tool_or_planner_output),
+                    original_prompt: original_prompt.as_deref(),
+                });
+                if let StallRetryDecision::Retry {
+                    next_attempt,
+                    prompt_text,
+                    elapsed_secs,
+                } = decision
+                {
+                    let mut state = stream_state.lock();
+                    if state.turn_id != turn_id || state.settling_turn_id != Some(turn_id) {
+                        return Ok(());
+                    }
+                    state.settling_turn_id = None;
+                    if sql_has_user_input {
+                        state.turn_user_input_persisted = true;
+                    }
+                    if state.user_cancel_requested {
+                        state.user_cancel_requested = false;
+                        complete_active_retry_activity(&mut state, &callback_events);
+                        drop(state);
+                        if let Some(watcher) = agy_watcher.as_ref() {
+                            watcher.on_foreground_settled(produced, false);
+                        }
+                        let _ = callback_events.send(DriverEvent::TurnFinished {
+                            success: true,
+                            summary: None,
+                        });
+                        return Ok(());
+                    }
+                    if !state.connection_wedged
+                        && !state.produced_content
+                        && !state.turn_produced_content
+                        && !state.turn_tools_seen
+                        && callback_requests.lock().is_empty()
+                    {
+                        state.turn_stall_retries_used = next_attempt;
+                        state.pending_stall_retry = Some(PendingStallRetry {
+                            turn_id,
+                            due_at: Instant::now() + stall_config.retry_backoff,
+                            prompt_text,
+                            failure_reason: format_stall_failure_reason(elapsed_secs, retries_used),
+                        });
+                        let activity_id = format!("agy-stall-retry:{native_session_id}");
+                        let title = tr!(
+                            "activity.antigravity_stall_retrying",
+                            seconds = elapsed_secs,
+                            attempt = next_attempt,
+                            max = stall_config.max_auto_retries
+                        );
+                        state.active_retry_activity = Some((activity_id.clone(), title.clone()));
+                        drop(state);
+                        let _ = callback_events.send(DriverEvent::Activity {
+                            id: Some(activity_id),
+                            kind: ActivityKind::Tool,
+                            title,
+                            detail: None,
+                            complete: false,
+                        });
+                        let _ = retry_wake.try_send(());
+                        return Ok(());
+                    }
+                }
+            }
+
+            let (superseded, late_user_cancel) = {
+                let mut state = stream_state.lock();
+                if state.turn_id != turn_id || state.settling_turn_id != Some(turn_id) {
+                    (true, false)
+                } else {
+                    state.settling_turn_id = None;
+                    let late_cancel = state.user_cancel_requested;
+                    state.user_cancel_requested = false;
+                    complete_active_retry_activity(&mut state, &callback_events);
+                    (false, late_cancel)
+                }
             };
+            if superseded {
+                return Ok(());
+            }
+            let effective_user_cancel = user_cancel || late_user_cancel;
             // Once the stall watchdog initiates cancel (and user didn't cancel),
-            // fail the turn regardless of stop_reason: some ACP workers reply
-            // `EndTurn` to `session/cancel` with truncated output.
-            let stall_failure = (!user_cancel)
+            // fail the turn even if the ACP worker answers `EndTurn` to `session/cancel`.
+            let stall_failure = (!effective_user_cancel)
                 .then(|| stall_cancel.map(|stall| stall.reason))
                 .flatten();
             let prompt_failed = result.is_err() || stall_failure.is_some();
@@ -2348,28 +2898,8 @@ fn finish_prompt_with_stall(
     park_on_background: bool,
     events: &impl DriverEventSink,
 ) -> bool {
-    // Prefer confirmed INVALID_MEDIA diagnostics (AGE-173) over a generic stall
-    // cancellation message if both race during settlement.
-    if let Some(failure) = stall_failure {
-        let preferred = native_failure
-            .as_ref()
-            .filter(|msg| crate::antigravity_media::is_invalid_media_error_text(msg))
-            .cloned()
-            .or_else(|| {
-                result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .filter(|msg| crate::antigravity_media::is_invalid_media_error_text(msg))
-            })
-            .unwrap_or(failure);
-        let _ = events.send(DriverEvent::Error(preferred.clone()));
-        let _ = events.send(DriverEvent::TurnFinished {
-            success: false,
-            summary: Some(preferred),
-        });
-        return false;
-    }
+    // Prefer concrete RPC / native provider failures (including AGE-173 INVALID_MEDIA)
+    // over generic stall banners so auth, quota, media, or refusal errors are never masked.
     let response = match result {
         Ok(response) => response,
         Err(error) => {
@@ -2384,10 +2914,11 @@ fn finish_prompt_with_stall(
                 }
                 _ => acp_error,
             };
+            let summary = stall_failure.is_some().then(|| message.clone());
             let _ = events.send(DriverEvent::Error(message));
             let _ = events.send(DriverEvent::TurnFinished {
                 success: false,
-                summary: None,
+                summary,
             });
             return false;
         }
@@ -2397,10 +2928,23 @@ fn finish_prompt_with_stall(
     // the protocol's verdict: reporting success here would show the user an
     // empty answer and no reason for it.
     if let Some(failure) = native_failure {
+        let summary = stall_failure.is_some().then(|| failure.clone());
         let _ = events.send(DriverEvent::Error(failure));
         let _ = events.send(DriverEvent::TurnFinished {
             success: false,
-            summary: None,
+            summary,
+        });
+        return false;
+    }
+    if matches!(
+        response.stop_reason,
+        StopReason::EndTurn | StopReason::Cancelled
+    ) && let Some(failure) = stall_failure
+    {
+        let _ = events.send(DriverEvent::Error(failure.clone()));
+        let _ = events.send(DriverEvent::TurnFinished {
+            success: false,
+            summary: Some(failure),
         });
         return false;
     }
@@ -2790,6 +3334,11 @@ fn handle_session_update(
         )
     ) {
         state.produced_content = true;
+        state.turn_produced_content = true;
+        if matches!(kind, Some("tool_call" | "tool_call_update")) {
+            state.turn_tools_seen = true;
+        }
+        complete_active_retry_activity(state, events);
     }
     match kind {
         Some("agent_message_chunk") => {
@@ -2917,6 +3466,29 @@ struct AcpStreamState {
     /// Set after force-settling an unresponsive worker so no new foreground prompts
     /// are sent over the wedged connection.
     connection_wedged: bool,
+    /// Monotonic identifier incremented on each user-submitted turn.
+    turn_id: u64,
+    /// Number of automatic stall retries already consumed in the current user turn.
+    turn_stall_retries_used: u8,
+    /// True if any tool call started during the current user turn (persists even
+    /// after `tools` empties on completion so completed tools veto auto-retry).
+    turn_tools_seen: bool,
+    /// True if any visible/thought/tool/plan update arrived during the current user turn.
+    turn_produced_content: bool,
+    /// Sticky flag remembering that SQLite already persisted the user's input step in
+    /// this turn, preventing duplicate user prompts when `max_auto_retries > 1`.
+    turn_user_input_persisted: bool,
+    /// Original user prompt for the current turn, used only if SQLite confirms the
+    /// user step was not persisted before a zero-output stall cancel.
+    turn_original_prompt: Option<String>,
+    /// Guards the async settle window between draining `prompt_requests` and either
+    /// scheduling `pending_stall_retry` or emitting `TurnFinished`.
+    settling_turn_id: Option<u64>,
+    /// Scheduled automatic continuation retry awaiting its backoff timer.
+    pending_stall_retry: Option<PendingStallRetry>,
+    /// In-flight UI activity `(id, title)` representing an active stall auto-retry,
+    /// completed once output resumes or the turn settles.
+    active_retry_activity: Option<(String, String)>,
 }
 
 /// Pull the agent's explanation out of a permission request's tool call.
@@ -4367,6 +4939,8 @@ for raw in sys.stdin:
             waiting_timeout: Some(Duration::from_secs(180)),
             cancel_grace: Duration::from_secs(15),
             poll_interval: Duration::from_secs(2),
+            max_auto_retries: 1,
+            retry_backoff: Duration::from_secs(2),
         };
         let t0 = Instant::now();
         let mut state = AcpStreamState {
@@ -4475,6 +5049,7 @@ for raw in sys.stdin:
         state.stall_cancel = Some(StallCancelState {
             reason: "stalled".into(),
             elapsed_secs: 90,
+            single_pending_request: true,
         });
         state.cancel_deadline = Some(cancel_at + cfg.cancel_grace);
         assert_eq!(
@@ -4598,5 +5173,203 @@ for raw in sys.stdin:
                 summary: None
             }
         ));
+    }
+
+    #[test]
+    fn finish_prompt_with_stall_prefers_native_and_rpc_failures_over_stall_banner() {
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let stall_reason = "Antigravity response stream stalled (no update for 180s).".to_owned();
+
+        // Native provider error (e.g. auth / quota) must not be masked by stall cancel.
+        assert!(!finish_prompt_with_stall(
+            Ok(PromptResponse::new(StopReason::Cancelled)),
+            Some("429 quota exceeded".into()),
+            Some(stall_reason.clone()),
+            false,
+            &events,
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::Error(msg) if msg == "429 quota exceeded"
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(summary)
+            } if summary == "429 quota exceeded"
+        ));
+
+        // RPC error must not be masked by stall cancel.
+        assert!(!finish_prompt_with_stall(
+            Err(agent_client_protocol::Error::internal_error()),
+            None,
+            Some(stall_reason.clone()),
+            false,
+            &events,
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::Error(_)
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(_)
+            }
+        ));
+
+        // Explicit refusal must not be masked by stall cancel.
+        assert!(!finish_prompt_with_stall(
+            Ok(PromptResponse::new(StopReason::Refusal)),
+            None,
+            Some(stall_reason),
+            false,
+            &events,
+        ));
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(summary)
+            } if summary == tr!("session.agent_declined_turn")
+        ));
+    }
+
+    #[test]
+    fn antigravity_stall_auto_retry_decision_matrix() {
+        let stall = StallCancelState {
+            reason: "stalled".into(),
+            elapsed_secs: 180,
+            single_pending_request: true,
+        };
+        let base = || StallRetryInput {
+            provider: ProviderKind::Antigravity,
+            stall_cancel: Some(&stall),
+            user_cancel: false,
+            retries_used: 0,
+            max_auto_retries: 1,
+            produced_content: false,
+            turn_tools_seen: false,
+            response_ok_retryable_stop: true,
+            native_failure_present: false,
+            has_live_detached_work: false,
+            sql_db_readable: Some(true),
+            sql_has_user_input: true,
+            sql_has_tool_or_planner_output: false,
+            original_prompt: Some("fix the bug"),
+        };
+
+        // 1. Eligible zero-output stall with persisted SQLite user step -> synthetic continuation.
+        assert_eq!(
+            decide_stall_retry(&base()),
+            StallRetryDecision::Retry {
+                next_attempt: 1,
+                prompt_text: AGY_STALL_RETRY_CONTINUATION_PROMPT.to_owned(),
+                elapsed_secs: 180,
+            }
+        );
+
+        // 2. Eligible zero-output stall when SQLite does NOT contain the user step -> resend original prompt.
+        let mut no_persisted_user = base();
+        no_persisted_user.sql_has_user_input = false;
+        assert_eq!(
+            decide_stall_retry(&no_persisted_user),
+            StallRetryDecision::Retry {
+                next_attempt: 1,
+                prompt_text: "fix the bug".to_owned(),
+                elapsed_secs: 180,
+            }
+        );
+
+        // 3. Exhausted budget or disabled auto-retry -> DoNotRetry.
+        let mut exhausted = base();
+        exhausted.retries_used = 1;
+        assert_eq!(decide_stall_retry(&exhausted), StallRetryDecision::DoNotRetry);
+
+        let mut disabled = base();
+        disabled.max_auto_retries = 0;
+        assert_eq!(decide_stall_retry(&disabled), StallRetryDecision::DoNotRetry);
+
+        // 4. User cancel, partial output, prior tool call, non-retryable stop, native failure,
+        //    detached work, unreadable DB, missing watcher, SQLite tool/planner output, or concurrent steer -> DoNotRetry.
+        let mut user_cancelled = base();
+        user_cancelled.user_cancel = true;
+        assert_eq!(decide_stall_retry(&user_cancelled), StallRetryDecision::DoNotRetry);
+
+        let mut partial_text = base();
+        partial_text.produced_content = true;
+        assert_eq!(decide_stall_retry(&partial_text), StallRetryDecision::DoNotRetry);
+
+        let mut tools_seen = base();
+        tools_seen.turn_tools_seen = true;
+        assert_eq!(decide_stall_retry(&tools_seen), StallRetryDecision::DoNotRetry);
+
+        let mut bad_stop = base();
+        bad_stop.response_ok_retryable_stop = false;
+        assert_eq!(decide_stall_retry(&bad_stop), StallRetryDecision::DoNotRetry);
+
+        let mut native_err = base();
+        native_err.native_failure_present = true;
+        assert_eq!(decide_stall_retry(&native_err), StallRetryDecision::DoNotRetry);
+
+        let mut detached = base();
+        detached.has_live_detached_work = true;
+        assert_eq!(decide_stall_retry(&detached), StallRetryDecision::DoNotRetry);
+
+        let mut unreadable = base();
+        unreadable.sql_db_readable = Some(false);
+        assert_eq!(decide_stall_retry(&unreadable), StallRetryDecision::DoNotRetry);
+
+        let mut no_watcher = base();
+        no_watcher.sql_db_readable = None;
+        assert_eq!(decide_stall_retry(&no_watcher), StallRetryDecision::DoNotRetry);
+
+        let mut sql_output = base();
+        sql_output.sql_has_tool_or_planner_output = true;
+        assert_eq!(decide_stall_retry(&sql_output), StallRetryDecision::DoNotRetry);
+
+        let multi_stall = StallCancelState {
+            reason: "stalled".into(),
+            elapsed_secs: 180,
+            single_pending_request: false,
+        };
+        let mut concurrent_steer = base();
+        concurrent_steer.stall_cancel = Some(&multi_stall);
+        assert_eq!(decide_stall_retry(&concurrent_steer), StallRetryDecision::DoNotRetry);
+
+        let mut other_provider = base();
+        other_provider.provider = ProviderKind::Cursor;
+        assert_eq!(decide_stall_retry(&other_provider), StallRetryDecision::DoNotRetry);
+
+        // 5. Attempt 2/2 keeps continuation prompt when sticky user_input_persisted is true.
+        let mut second_retry = base();
+        second_retry.retries_used = 1;
+        second_retry.max_auto_retries = 2;
+        assert_eq!(
+            decide_stall_retry(&second_retry),
+            StallRetryDecision::Retry {
+                next_attempt: 2,
+                prompt_text: AGY_STALL_RETRY_CONTINUATION_PROMPT.to_owned(),
+                elapsed_secs: 180,
+            }
+        );
+
+        // 6. Locale keys for auto-retry status and post-retry failure must resolve.
+        let retrying = tr!(
+            "activity.antigravity_stall_retrying",
+            seconds = 180,
+            attempt = 1,
+            max = 1
+        );
+        assert_ne!(retrying, "activity.antigravity_stall_retrying");
+        let after_retries = format_stall_failure_reason(180, 1);
+        assert_ne!(
+            after_retries,
+            "session.antigravity_stream_stalled_after_retries"
+        );
+        let first_stall = format_stall_failure_reason(180, 0);
+        assert_ne!(first_stall, "session.antigravity_stream_stalled");
     }
 }

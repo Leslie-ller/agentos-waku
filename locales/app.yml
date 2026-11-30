@@ -834,6 +834,8 @@ activity.compaction_failed:
   en: Context compaction failed
 activity.provider_retrying:
   en: Retrying the request
+activity.antigravity_stall_retrying:
+  en: "Antigravity stream stalled (%{seconds}s) — retrying (%{attempt}/%{max})…"
 activity.provider_service_waiting:
   en: Waiting for the %{provider} service
 activity.provider_service_reconnected:
@@ -1310,6 +1312,8 @@ session.agent_stopped_reason:
   en: "The agent stopped: %{reason}"
 session.antigravity_stream_stalled:
   en: "Antigravity response stream stalled (no update for %{seconds}s). Turn cancelled — retry or send a follow-up."
+session.antigravity_stream_stalled_after_retries:
+  en: "Antigravity response stream stalled (no update for %{seconds}s) after automatic retry (%{retries}/%{retries}). Turn cancelled — retry or send a follow-up."
 session.antigravity_stream_stalled_unresponsive:
   en: "Antigravity response stream stalled (no update for %{seconds}s) and did not respond to cancel. Reconnecting on next turn."
 

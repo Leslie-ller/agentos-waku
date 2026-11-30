@@ -426,6 +426,7 @@ activity.compacting_context: コンテキストを圧縮しています
 activity.compacted_context: コンテキストを圧縮しました
 activity.compaction_failed: コンテキストの圧縮に失敗しました
 activity.provider_retrying: リクエストを再試行しています
+activity.antigravity_stall_retrying: "Antigravity の応答ストリームが停止しました（%{seconds}秒）— 自動再試行中（%{attempt}/%{max}）…"
 activity.provider_service_waiting: "%{provider} サービスを待機しています"
 activity.provider_service_reconnected: "%{provider} サービスに再接続しました"
 activity.background_shell: バックグラウンドシェル
@@ -673,6 +674,7 @@ session.agent_ran_out_of_context: このターンでエージェントのコン�
 session.agent_declined_turn: エージェントはこのターンを辞退しました
 session.agent_stopped_reason: "エージェントが停止しました：%{reason}"
 session.antigravity_stream_stalled: "Antigravity の応答ストリームが停止しました（%{seconds}秒間更新なし）。ターンを中止しました。再試行または続行してください。"
+session.antigravity_stream_stalled_after_retries: "Antigravity の応答ストリームが停止し（%{seconds}秒間更新なし）、自動再試行（%{retries}回）後も回復しませんでした。ターンを中止しました。手動で再試行または続行してください。"
 session.antigravity_stream_stalled_unresponsive: "Antigravity の応答ストリームが停止し（%{seconds}秒間更新なし）、キャンセルにも応答しませんでした。次のターンで再接続します。"
 
 errors.open_session: "そのタスクを開けませんでした：%{error}"

@@ -222,6 +222,7 @@ struct DecodedStep {
     idx: i64,
     status: i32,
     created_at_secs: Option<i64>,
+    has_user_input: bool,
     tool_call: Option<DecodedToolCall>,
     task_details: Option<DecodedTaskDetails>,
     system_message: Option<DecodedSystemMessage>,
@@ -665,6 +666,11 @@ fn decode_step(
                     }
                 }
             }
+            (19, 2) => {
+                if r.read_bytes().is_some() {
+                    step.has_user_input = true;
+                }
+            }
             (20, 2) => {
                 if let Some(sub) = r.read_bytes() {
                     step.planner = Some(decode_planner(sub));
@@ -788,34 +794,36 @@ fn max_step_idx(db: &Path) -> i64 {
         .unwrap_or(-1)
 }
 
-fn read_steps_since(db: &Path, min_idx: i64) -> Vec<DecodedStep> {
-    let Some(conn) = open_readonly(db) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT idx, status, task_details, \
-         CASE WHEN length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
-         FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(rusqlite::params![min_idx, MAX_STEP_PAYLOAD_BYTES as i64], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i32>(1).unwrap_or(0),
-            r.get::<_, Option<Vec<u8>>>(2).unwrap_or(None),
-            r.get::<_, Option<Vec<u8>>>(3).unwrap_or(None),
-        ))
-    }) else {
-        return Vec::new();
-    };
+fn try_read_steps_since(db: &Path, min_idx: i64) -> Option<Vec<DecodedStep>> {
+    let conn = open_readonly(db)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT idx, status, task_details, \
+             CASE WHEN length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
+             FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![min_idx, MAX_STEP_PAYLOAD_BYTES as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i32>(1).unwrap_or(0),
+                r.get::<_, Option<Vec<u8>>>(2).unwrap_or(None),
+                r.get::<_, Option<Vec<u8>>>(3).unwrap_or(None),
+            ))
+        })
+        .ok()?;
     let mut steps = Vec::new();
-    for row in rows.flatten() {
-        let (idx, status, td_col, payload) = row;
+    for row in rows {
+        let (idx, status, td_col, payload) = row.ok()?;
         let payload_bytes = payload.unwrap_or_default();
         steps.push(decode_step(idx, status, td_col.as_deref(), &payload_bytes));
     }
-    steps
+    Some(steps)
+}
+
+fn read_steps_since(db: &Path, min_idx: i64) -> Vec<DecodedStep> {
+    try_read_steps_since(db, min_idx).unwrap_or_default()
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -1121,6 +1129,23 @@ pub struct ForegroundSettlement {
     pub is_invalid_media: bool,
 }
 
+/// Strictly read-only inspection of the current foreground attempt (`idx > foreground_start_idx`)
+/// performed without clearing `foreground_active` or emitting watcher events.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ForegroundAttemptInspection {
+    /// True when SQLite opened and queried cleanly (or no trajectory DB exists yet).
+    pub db_readable: bool,
+    /// True if a foreground `UserInput` step (tag 19) is persisted after `foreground_start_idx`.
+    pub has_user_input_step: bool,
+    /// True if any foreground non-detached step recorded tool work, planner response text,
+    /// or planner tool calls.
+    pub has_tool_or_planner_output: bool,
+    /// True if any detached background task/subagent is currently live.
+    pub has_live_detached_work: bool,
+    /// Native provider failure recorded in the latest foreground step, if any.
+    pub native_failure: Option<String>,
+}
+
 struct WatcherShared {
     foreground_active: bool,
     foreground_start_idx: i64,
@@ -1422,6 +1447,71 @@ impl AntigravityTrajectoryWatcher {
             foreground_fingerprint: saw_foreground_step.then_some(hash),
             running_tool_step,
             db_read_error: false,
+        }
+    }
+
+    /// Inspects the current foreground attempt without clearing `foreground_active`
+    /// or emitting watcher events, so `acp.rs` can decide automatic stall retry
+    /// while keeping watcher foreground ownership intact across retry backoff.
+    pub fn inspect_foreground_attempt(&self) -> ForegroundAttemptInspection {
+        let (foreground_start_idx, birth_step_idx, cached_live) = match self.shared.0.lock() {
+            Ok(state) => (
+                state.foreground_start_idx,
+                state.birth_step_idx,
+                state.has_live_detached_work,
+            ),
+            Err(_) => {
+                return ForegroundAttemptInspection {
+                    db_readable: false,
+                    ..Default::default()
+                };
+            }
+        };
+        if !self.db_path.is_file() {
+            return ForegroundAttemptInspection {
+                db_readable: true,
+                has_live_detached_work: cached_live,
+                ..Default::default()
+            };
+        }
+        let min_idx = birth_step_idx.min(foreground_start_idx.saturating_add(1));
+        let Some(steps) = try_read_steps_since(&self.db_path, min_idx) else {
+            return ForegroundAttemptInspection {
+                db_readable: false,
+                has_live_detached_work: cached_live,
+                ..Default::default()
+            };
+        };
+        let native_failure = extract_turn_failure(&steps, foreground_start_idx).map(|(msg, _)| msg);
+        let has_live_detached_work = extract_background_items(&self.conversations_dir, &steps)
+            .iter()
+            .any(|(_, counts_detached)| *counts_detached);
+        let mut has_user_input_step = false;
+        let mut has_tool_or_planner_output = false;
+        for step in steps.iter().filter(|s| s.idx > foreground_start_idx) {
+            if step.task_details.is_some() || step.subagent.is_some() {
+                continue;
+            }
+            if step.has_user_input {
+                has_user_input_step = true;
+            }
+            let planner_has_output = step
+                .planner
+                .as_ref()
+                .is_some_and(|p| !p.response.trim().is_empty() || p.has_tool_calls);
+            let tool_step = step.tool_call.is_some()
+                || !step.generic_args.is_empty()
+                || step.generic_result.is_some();
+            if planner_has_output || tool_step {
+                has_tool_or_planner_output = true;
+            }
+        }
+        ForegroundAttemptInspection {
+            db_readable: true,
+            has_user_input_step,
+            has_tool_or_planner_output,
+            has_live_detached_work,
+            native_failure,
         }
     }
 
@@ -2265,6 +2355,103 @@ mod tests {
             probe_huge_done.foreground_fingerprint,
             probe_huge_run.foreground_fingerprint
         );
+
+        drop(watcher);
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inspect_foreground_attempt_detects_user_input_output_and_keeps_foreground_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "waku-agy-watch-retry-inspect-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sess-inspect.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                task_details BLOB,
+                step_payload BLOB
+            );",
+        )
+        .unwrap();
+
+        // Prior turn steps (0, 1) before foreground_start_idx must be ignored.
+        let mut old_user = Vec::new();
+        encode_field_varint(4, STEP_STATUS_DONE as u64, &mut old_user);
+        encode_field_bytes(19, b"prior prompt", &mut old_user);
+        conn.execute(
+            "INSERT INTO steps (idx, status, step_payload) VALUES (0, ?1, ?2)",
+            rusqlite::params![STEP_STATUS_DONE, old_user],
+        )
+        .unwrap();
+        let mut old_planner = Vec::new();
+        encode_field_str(1, "prior answer", &mut old_planner);
+        let mut old_step1 = Vec::new();
+        encode_field_varint(4, STEP_STATUS_DONE as u64, &mut old_step1);
+        encode_field_bytes(20, &old_planner, &mut old_step1);
+        conn.execute(
+            "INSERT INTO steps (idx, status, step_payload) VALUES (1, ?1, ?2)",
+            rusqlite::params![STEP_STATUS_DONE, old_step1],
+        )
+        .unwrap();
+        assert!(decode_step(0, STEP_STATUS_DONE, None, &old_user).has_user_input);
+        assert!(!decode_step(1, STEP_STATUS_DONE, None, &old_step1).has_user_input);
+
+        let (events, rx) = crate::driver::test_event_channel();
+        let watcher = AntigravityTrajectoryWatcher::start(dir.clone(), "sess-inspect", events);
+        watcher.mark_foreground_start(); // foreground_start_idx = 1
+
+        let insp0 = watcher.inspect_foreground_attempt();
+        assert!(insp0.db_readable);
+        assert!(!insp0.has_user_input_step);
+        assert!(!insp0.has_tool_or_planner_output);
+
+        // Step 2: persisted UserInput (tag 19) with no planner or tool output yet.
+        let mut user_step = Vec::new();
+        encode_field_varint(4, STEP_STATUS_DONE as u64, &mut user_step);
+        encode_field_bytes(19, b"hello", &mut user_step);
+        conn.execute(
+            "INSERT INTO steps (idx, status, step_payload) VALUES (2, ?1, ?2)",
+            rusqlite::params![STEP_STATUS_DONE, user_step],
+        )
+        .unwrap();
+
+        let insp1 = watcher.inspect_foreground_attempt();
+        assert!(insp1.db_readable);
+        assert!(insp1.has_user_input_step);
+        assert!(!insp1.has_tool_or_planner_output);
+        assert!(!insp1.has_live_detached_work);
+        assert!(insp1.native_failure.is_none());
+
+        // Watcher must retain foreground ownership so autonomous wakeups cannot fire during retry backoff.
+        watcher.note_acp_autonomous_update(true);
+        assert!(
+            rx.try_recv().is_err(),
+            "inspect_foreground_attempt must keep foreground_active=true"
+        );
+
+        // Step 3: PlannerResponse with visible text -> must report has_tool_or_planner_output.
+        let mut planner = Vec::new();
+        encode_field_str(1, "already answered", &mut planner);
+        let mut step3 = Vec::new();
+        encode_field_varint(4, STEP_STATUS_DONE as u64, &mut step3);
+        encode_field_bytes(20, &planner, &mut step3);
+        conn.execute(
+            "INSERT INTO steps (idx, status, step_payload) VALUES (3, ?1, ?2)",
+            rusqlite::params![STEP_STATUS_DONE, step3],
+        )
+        .unwrap();
+
+        let insp2 = watcher.inspect_foreground_attempt();
+        assert!(insp2.db_readable);
+        assert!(insp2.has_user_input_step);
+        assert!(insp2.has_tool_or_planner_output);
 
         drop(watcher);
         drop(conn);
