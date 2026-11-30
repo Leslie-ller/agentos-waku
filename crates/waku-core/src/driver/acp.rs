@@ -640,6 +640,7 @@ enum PromptDispatchMode {
 struct ModelCacheRespawnPlan {
     turn_id: u64,
     next_attempt: u8,
+    turn_stall_retries_used: u8,
     retry_prompt: String,
     activity_id: String,
     activity_title: String,
@@ -659,12 +660,29 @@ struct RespawnContinuation {
     plan: ModelCacheRespawnPlan,
 }
 
+const UNKNOWN_MODEL_NOTICE_TAIL_MAX_BYTES: usize = 512;
+
 fn is_antigravity_unknown_model_key_error(text: &str) -> bool {
     text.contains("unknown model key MODEL_PLACEHOLDER_") && text.contains("model not found")
 }
 
 fn is_antigravity_unknown_model_key_notice(text: &str) -> bool {
     text.contains('⚠') && is_antigravity_unknown_model_key_error(text)
+}
+
+/// Appends an ACP `agent_message_chunk` into a bounded rolling tail buffer so
+/// `⚠` and `unknown model key MODEL_PLACEHOLDER_*: model not found` are still
+/// detected when split across multiple chunks.
+fn push_unknown_model_notice_chunk(tail: &mut String, chunk: &str) -> bool {
+    tail.push_str(chunk);
+    if tail.len() > UNKNOWN_MODEL_NOTICE_TAIL_MAX_BYTES {
+        let mut cut = tail.len() - UNKNOWN_MODEL_NOTICE_TAIL_MAX_BYTES;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+    is_antigravity_unknown_model_key_notice(tail)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -676,7 +694,6 @@ struct ModelCacheRespawnInput<'a> {
     max_model_cache_retries: u8,
     has_live_detached_work: bool,
     sql_db_readable: Option<bool>,
-    rpc_error_confirmed: bool,
     sql_has_user_input: bool,
     had_prior_output_or_tools: bool,
     original_prompt: Option<&'a str>,
@@ -709,7 +726,9 @@ fn decide_model_cache_respawn(input: &ModelCacheRespawnInput<'_>) -> ModelCacheR
     {
         return ModelCacheRespawnDecision::DoNotRespawn;
     }
-    if input.sql_db_readable != Some(true) && !input.rpc_error_confirmed {
+    // Always require a readable SQLite trajectory before respawning so we never
+    // kill a worker with unknown detached-work state or duplicate an unverified prompt.
+    if input.sql_db_readable != Some(true) {
         return ModelCacheRespawnDecision::DoNotRespawn;
     }
     let prompt_text = if input.sql_has_user_input || input.had_prior_output_or_tools {
@@ -1157,6 +1176,7 @@ async fn run_sdk_connection(
             } else {
                 None
             };
+            let strict_resume = initial_respawn.is_some();
             let (mut session_id, modes, mut config_options) = establish_session(
                 &connection,
                 &initialize,
@@ -1164,6 +1184,7 @@ async fn run_sdk_connection(
                 &cwd,
                 &mcp_servers,
                 &suppress_session_updates,
+                strict_resume,
             )
             .await?;
 
@@ -1283,6 +1304,7 @@ async fn run_sdk_connection(
                     {
                         let mut state = stream_state.lock();
                         state.turn_id = plan.turn_id;
+                        state.turn_stall_retries_used = plan.turn_stall_retries_used;
                         state.turn_model_cache_retries_used = plan.next_attempt;
                         state.turn_user_input_persisted = plan.user_input_persisted;
                         state.turn_tools_seen = plan.turn_tools_seen;
@@ -1948,6 +1970,7 @@ async fn run_sdk_connection(
                             &cwd,
                             &mcp_servers,
                             &suppress_session_updates,
+                            false,
                         )
                         .await
                         {
@@ -2161,6 +2184,7 @@ async fn establish_session(
     cwd: &Path,
     mcp_servers: &[McpServer],
     suppress_session_updates: &AtomicBool,
+    strict_resume: bool,
 ) -> agent_client_protocol::Result<(
     SessionId,
     Option<SessionModeState>,
@@ -2204,6 +2228,12 @@ async fn establish_session(
                     response.config_options,
                 ));
             }
+        }
+
+        if strict_resume {
+            return Err(agent_client_protocol::Error::internal_error().data(format!(
+                "failed to resume existing ACP session {existing} during automatic recovery"
+            )));
         }
     }
 
@@ -2884,6 +2914,7 @@ fn send_prompt(
         if is_fresh_turn {
             state.produced_content = false;
             state.saw_unknown_model_key_notice = false;
+            state.unknown_model_notice_tail.clear();
             state.tools.clear();
             state.unattributed_tool_active = false;
             state.stall_cancel = None;
@@ -2944,6 +2975,7 @@ fn send_prompt(
                 let original_prompt = state.turn_original_prompt.clone();
                 state.settling_turn_id = Some(turn_id);
                 state.saw_unknown_model_key_notice = false;
+                state.unknown_model_notice_tail.clear();
                 state.cancel_deadline = None;
                 state.user_cancel_requested = false;
                 state.turn_phase = AcpTurnPhase::Idle;
@@ -3027,7 +3059,6 @@ fn send_prompt(
                         .as_ref()
                         .is_some_and(|insp| insp.has_live_detached_work),
                     sql_db_readable: inspection.as_ref().map(|insp| insp.db_readable),
-                    rpc_error_confirmed: rpc_unknown_model_error.is_some(),
                     sql_has_user_input,
                     had_prior_output_or_tools,
                     original_prompt: original_prompt.as_deref(),
@@ -3073,6 +3104,7 @@ fn send_prompt(
                         let plan = ModelCacheRespawnPlan {
                             turn_id,
                             next_attempt,
+                            turn_stall_retries_used: state.turn_stall_retries_used,
                             retry_prompt: prompt_text,
                             activity_id: activity_id.clone(),
                             activity_title: activity_title.clone(),
@@ -3806,7 +3838,9 @@ fn handle_session_update(
         && update
             .pointer("/content/text")
             .and_then(Value::as_str)
-            .is_some_and(is_antigravity_unknown_model_key_notice);
+            .is_some_and(|chunk| {
+                push_unknown_model_notice_chunk(&mut state.unknown_model_notice_tail, chunk)
+            });
     if is_model_cache_notice {
         state.saw_unknown_model_key_notice = true;
     }
@@ -3966,6 +4000,9 @@ struct AcpStreamState {
     /// model key MODEL_PLACEHOLDER_*: model not found` notice so SQLite terminal error
     /// inspection runs even though `produced_content` became true.
     saw_unknown_model_key_notice: bool,
+    /// Bounded rolling tail buffer of recent `agent_message_chunk` text for detecting
+    /// split-chunk `⚠ ... unknown model key MODEL_PLACEHOLDER_*: model not found` notices.
+    unknown_model_notice_tail: String,
     /// True if any tool call started during the current user turn (persists even
     /// after `tools` empties on completion so completed tools veto auto-retry).
     turn_tools_seen: bool,
@@ -5889,6 +5926,20 @@ for raw in sys.stdin:
             "429 quota exceeded"
         ));
 
+        // Split-chunk warning detection works across chunk boundaries while plain prose does not.
+        let mut tail = String::new();
+        assert!(!push_unknown_model_notice_chunk(&mut tail, "\n⚠ "));
+        assert!(!push_unknown_model_notice_chunk(
+            &mut tail,
+            "agent executor error: generating and executing: "
+        ));
+        assert!(push_unknown_model_notice_chunk(
+            &mut tail,
+            "unknown model key MODEL_PLACEHOLDER_M532: model not found\n"
+        ));
+        let mut prose_tail = String::new();
+        assert!(!push_unknown_model_notice_chunk(&mut prose_tail, exec_err));
+
         let base = || ModelCacheRespawnInput {
             provider: ProviderKind::Antigravity,
             confirmed_error: Some(exec_err),
@@ -5897,7 +5948,6 @@ for raw in sys.stdin:
             max_model_cache_retries: 1,
             has_live_detached_work: false,
             sql_db_readable: Some(true),
-            rpc_error_confirmed: false,
             sql_has_user_input: true,
             had_prior_output_or_tools: false,
             original_prompt: Some("continue debugging"),
