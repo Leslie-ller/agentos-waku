@@ -60,6 +60,7 @@ enum CommandMessage {
     RecoverCorruptMedia {
         after_idx: Option<i64>,
     },
+    RespawnForModelCache(ModelCacheRespawnPlan),
     Shutdown,
 }
 
@@ -183,7 +184,7 @@ impl AcpDriver {
             .and_then(super::support::HeadlessComputerUseRuntime::grok_home)
             .map(ToOwned::to_owned);
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let agent = sdk_agent(
+        let initial_agent = sdk_agent(
             provider,
             &binary,
             &cwd,
@@ -207,25 +208,108 @@ impl AcpDriver {
                     let _ = thread_events.send(DriverEvent::ProcessExited);
                     return;
                 }
+                let stderr_lines_loop = stderr_lines.clone();
+                let events_loop = thread_events.clone();
                 let result = smol::block_on(smol::future::race(
-                    run_sdk_connection(
-                        agent,
-                        provider,
-                        cwd,
-                        mode,
-                        model,
-                        reasoning_effort,
-                        service_tier,
-                        context_window,
-                        resume_session_id,
-                        fork_context,
-                        mcp_companion,
-                        grok_title_home,
-                        agy_native_acp_streams_wakeups,
-                        command_tx,
-                        command_rx,
-                        thread_events.clone(),
-                    ),
+                    async move {
+                        let mut next_agent = Some(initial_agent);
+                        let mut cur_model = model;
+                        let mut cur_effort = reasoning_effort;
+                        let mut cur_tier = service_tier;
+                        let mut cur_window = context_window;
+                        let mut cur_resume_id = resume_session_id;
+                        let mut cur_fork_context = fork_context;
+                        let mut cur_respawn: Option<ModelCacheRespawnPlan> = None;
+
+                        loop {
+                            let agent = match next_agent.take() {
+                                Some(agent) => agent,
+                                None => {
+                                    stderr_lines_loop.lock().clear();
+                                    let launch = launch_for(
+                                        provider,
+                                        &binary,
+                                        mode,
+                                        cur_effort.as_deref(),
+                                    )
+                                    .map_err(|err| {
+                                        agent_client_protocol::Error::internal_error()
+                                            .data(err.to_string())
+                                    })?;
+                                    sdk_agent(
+                                        provider,
+                                        &binary,
+                                        &cwd,
+                                        launch,
+                                        None,
+                                        stderr_lines_loop.clone(),
+                                    )
+                                    .map_err(|err| {
+                                        agent_client_protocol::Error::internal_error()
+                                            .data(err.to_string())
+                                    })?
+                                }
+                            };
+                            let respawn_failure_fallback = cur_respawn.as_ref().map(|plan| {
+                                (
+                                    plan.activity_id.clone(),
+                                    plan.activity_title.clone(),
+                                    plan.failure_reason.clone(),
+                                )
+                            });
+                            match run_sdk_connection(
+                                agent,
+                                provider,
+                                cwd.clone(),
+                                mode,
+                                cur_model.clone(),
+                                cur_effort.clone(),
+                                cur_tier.clone(),
+                                cur_window.clone(),
+                                cur_resume_id.clone(),
+                                cur_fork_context.take(),
+                                mcp_companion.clone(),
+                                grok_title_home.clone(),
+                                agy_native_acp_streams_wakeups,
+                                cur_respawn.take(),
+                                command_tx.clone(),
+                                command_rx.clone(),
+                                events_loop.clone(),
+                            )
+                            .await
+                            {
+                                Ok(Some(cont)) => {
+                                    cur_resume_id = Some(cont.resume_session_id);
+                                    cur_model = cont.model;
+                                    cur_effort = cont.reasoning_effort;
+                                    cur_tier = cont.service_tier;
+                                    cur_window = cont.context_window;
+                                    cur_respawn = Some(cont.plan);
+                                }
+                                Ok(None) => return Ok(()),
+                                Err(error) => {
+                                    if let Some((activity_id, activity_title, failure_reason)) =
+                                        respawn_failure_fallback
+                                    {
+                                        let _ = events_loop.send(DriverEvent::Activity {
+                                            id: Some(activity_id),
+                                            kind: ActivityKind::Tool,
+                                            title: activity_title,
+                                            detail: None,
+                                            complete: true,
+                                        });
+                                        let _ = events_loop
+                                            .send(DriverEvent::Error(failure_reason.clone()));
+                                        let _ = events_loop.send(DriverEvent::TurnFinished {
+                                            success: false,
+                                            summary: Some(failure_reason),
+                                        });
+                                    }
+                                    return Err(error);
+                                }
+                            }
+                        }
+                    },
                     async move {
                         let _ = shutdown_rx.recv().await;
                         Ok(())
@@ -431,6 +515,16 @@ const DEFAULT_AGY_STALL_RETRY_BACKOFF_SECS: u64 = 2;
 const AGY_STALL_RETRY_CONTINUATION_PROMPT: &str =
     "(The previous response stream stalled before any output was produced and was cancelled. \
      Please respond to the user's preceding message without repeating any completed actions.)";
+/// Default number of automatic worker-respawn retries per user turn when an
+/// Antigravity worker's in-memory `fetchAvailableModels` cache transiently drops
+/// the active `MODEL_PLACEHOLDER_*` key (`unknown model key ...: model not found`).
+/// Set `WAKU_AGY_MODEL_CACHE_RETRIES=0` to disable automatic respawn retry.
+const DEFAULT_AGY_MODEL_CACHE_RETRIES: u8 = 1;
+/// Synthetic continuation sent to a freshly respawned Antigravity worker after
+/// recovering from a stale in-memory model catalog cache error.
+const AGY_MODEL_CACHE_RESPAWN_CONTINUATION_PROMPT: &str =
+    "(The previous Antigravity worker hit a stale model cache error and was restarted. \
+     Please continue from where you left off without repeating any completed actions.)";
 const AGY_STALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Maximum consecutive SQLite read errors allowed to defer a stall cancellation
 /// before proceeding anyway.
@@ -444,6 +538,7 @@ struct AntigravityStallConfig {
     poll_interval: Duration,
     max_auto_retries: u8,
     retry_backoff: Duration,
+    max_model_cache_retries: u8,
 }
 
 impl AntigravityStallConfig {
@@ -475,6 +570,10 @@ impl AntigravityStallConfig {
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(DEFAULT_AGY_STALL_RETRY_BACKOFF_SECS),
             ),
+            max_model_cache_retries: std::env::var("WAKU_AGY_MODEL_CACHE_RETRIES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(DEFAULT_AGY_MODEL_CACHE_RETRIES),
         }
     }
 
@@ -534,6 +633,97 @@ enum PromptDispatchMode {
     UserTurn,
     Steer,
     StallAutoRetry,
+    ModelCacheRespawnRetry,
+}
+
+#[derive(Clone, Debug)]
+struct ModelCacheRespawnPlan {
+    turn_id: u64,
+    next_attempt: u8,
+    retry_prompt: String,
+    activity_id: String,
+    activity_title: String,
+    failure_reason: String,
+    user_input_persisted: bool,
+    turn_tools_seen: bool,
+    turn_produced_content: bool,
+    original_prompt: Option<String>,
+}
+
+struct RespawnContinuation {
+    resume_session_id: String,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+    context_window: Option<String>,
+    plan: ModelCacheRespawnPlan,
+}
+
+fn is_antigravity_unknown_model_key_error(text: &str) -> bool {
+    text.contains("unknown model key MODEL_PLACEHOLDER_") && text.contains("model not found")
+}
+
+fn is_antigravity_unknown_model_key_notice(text: &str) -> bool {
+    text.contains('⚠') && is_antigravity_unknown_model_key_error(text)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ModelCacheRespawnInput<'a> {
+    provider: ProviderKind,
+    confirmed_error: Option<&'a str>,
+    user_cancel: bool,
+    retries_used: u8,
+    max_model_cache_retries: u8,
+    has_live_detached_work: bool,
+    sql_db_readable: Option<bool>,
+    rpc_error_confirmed: bool,
+    sql_has_user_input: bool,
+    had_prior_output_or_tools: bool,
+    original_prompt: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ModelCacheRespawnDecision {
+    Respawn {
+        next_attempt: u8,
+        prompt_text: String,
+        failure_reason: String,
+    },
+    DoNotRespawn,
+}
+
+fn decide_model_cache_respawn(input: &ModelCacheRespawnInput<'_>) -> ModelCacheRespawnDecision {
+    if input.provider != ProviderKind::Antigravity {
+        return ModelCacheRespawnDecision::DoNotRespawn;
+    }
+    let Some(error) = input
+        .confirmed_error
+        .filter(|err| is_antigravity_unknown_model_key_error(err))
+    else {
+        return ModelCacheRespawnDecision::DoNotRespawn;
+    };
+    if input.user_cancel
+        || input.max_model_cache_retries == 0
+        || input.retries_used >= input.max_model_cache_retries
+        || input.has_live_detached_work
+    {
+        return ModelCacheRespawnDecision::DoNotRespawn;
+    }
+    if input.sql_db_readable != Some(true) && !input.rpc_error_confirmed {
+        return ModelCacheRespawnDecision::DoNotRespawn;
+    }
+    let prompt_text = if input.sql_has_user_input || input.had_prior_output_or_tools {
+        AGY_MODEL_CACHE_RESPAWN_CONTINUATION_PROMPT.to_owned()
+    } else if let Some(original) = input.original_prompt.filter(|s| !s.is_empty()) {
+        original.to_owned()
+    } else {
+        return ModelCacheRespawnDecision::DoNotRespawn;
+    };
+    ModelCacheRespawnDecision::Respawn {
+        next_attempt: input.retries_used.saturating_add(1),
+        prompt_text,
+        failure_reason: error.to_owned(),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -724,12 +914,15 @@ async fn run_sdk_connection(
     mcp_companion: Option<crate::mcp_companion::McpCompanionLaunch>,
     grok_title_home: Option<std::path::PathBuf>,
     agy_native_acp_streams_wakeups: bool,
+    initial_respawn: Option<ModelCacheRespawnPlan>,
     command_tx: smol::channel::Sender<CommandMessage>,
     commands: smol::channel::Receiver<CommandMessage>,
     events: DriverEventSender,
-) -> agent_client_protocol::Result<()> {
+) -> agent_client_protocol::Result<Option<RespawnContinuation>> {
     let suppress_session_updates = Arc::new(AtomicBool::new(false));
     let stream_state = Arc::new(Mutex::new(AcpStreamState::default()));
+    let respawn_out: Arc<Mutex<Option<RespawnContinuation>>> = Arc::new(Mutex::new(None));
+    let respawn_out_inner = respawn_out.clone();
     let pending_permissions: PendingPermissions = Arc::new(Mutex::new(HashMap::new()));
     let pending_user_inputs: PendingAcpUserInputs = Arc::new(Mutex::new(HashMap::new()));
     let prompt_requests = Arc::new(Mutex::new(PendingPrompts::default()));
@@ -750,8 +943,13 @@ async fn run_sdk_connection(
                 let agy_watcher_slot = agy_watcher_slot.clone();
                 async move |notification: SessionNotification, _connection| {
                     if !suppress_session_updates.load(Ordering::Acquire) {
-                        if stream_state.lock().pending_stall_retry.is_some() {
-                            return Ok(());
+                        {
+                            let state = stream_state.lock();
+                            if state.pending_stall_retry.is_some()
+                                || state.pending_model_cache_respawn.is_some()
+                            {
+                                return Ok(());
+                            }
                         }
                         if provider == ProviderKind::Antigravity
                             && let Some(watcher) = agy_watcher_slot.lock().clone()
@@ -773,7 +971,9 @@ async fn run_sdk_connection(
                             }
                         }
                         let mut state = stream_state.lock();
-                        if state.pending_stall_retry.is_some() {
+                        if state.pending_stall_retry.is_some()
+                            || state.pending_model_cache_respawn.is_some()
+                        {
                             return Ok(());
                         }
                         handle_session_update(provider, notification, &events, &mut state)?;
@@ -817,7 +1017,10 @@ async fn run_sdk_connection(
                 async move |request: RequestPermissionRequest, responder, _connection| {
                     {
                         let mut state = stream_state.lock();
-                        if state.pending_stall_retry.is_some() || state.settling_turn_id.is_some() {
+                        if state.pending_stall_retry.is_some()
+                            || state.pending_model_cache_respawn.is_some()
+                            || state.settling_turn_id.is_some()
+                        {
                             drop(state);
                             let _ = responder.respond(RequestPermissionResponse::new(
                                 RequestPermissionOutcome::Cancelled,
@@ -857,7 +1060,10 @@ async fn run_sdk_connection(
                     };
                     {
                         let mut state = stream_state.lock();
-                        if state.pending_stall_retry.is_some() || state.settling_turn_id.is_some() {
+                        if state.pending_stall_retry.is_some()
+                            || state.pending_model_cache_respawn.is_some()
+                            || state.settling_turn_id.is_some()
+                        {
                             drop(state);
                             responder.respond(cancelled_user_input_response(kind))?;
                             return Ok(Handled::Yes);
@@ -971,12 +1177,14 @@ async fn run_sdk_connection(
                     .await;
             }
             let native_session_id = session_id.to_string();
-            let _ = events.send(DriverEvent::Connected {
-                provider_cursor: Some(ProviderResumeCursor::from_session_id(
-                    provider,
-                    native_session_id.clone(),
-                )),
-            });
+            if initial_respawn.is_none() {
+                let _ = events.send(DriverEvent::Connected {
+                    provider_cursor: Some(ProviderResumeCursor::from_session_id(
+                        provider,
+                        native_session_id.clone(),
+                    )),
+                });
+            }
             if let Some((title, detail)) = pre_open_repair {
                 let _ = events.send(DriverEvent::Activity {
                     id: None,
@@ -991,7 +1199,7 @@ async fn run_sdk_connection(
             let mut current_effort = reasoning_effort;
             let mut current_tier = service_tier;
             let mut current_window = context_window;
-            apply_model(
+            let model_applied = apply_model(
                 &connection,
                 provider,
                 &session_id,
@@ -1023,6 +1231,102 @@ async fn run_sdk_connection(
 
             let stall_config = AntigravityStallConfig::from_env();
             let (retry_wake_tx, retry_wake_rx) = smol::channel::unbounded::<()>();
+            let mut deferred_commands: std::collections::VecDeque<CommandMessage> =
+                std::collections::VecDeque::new();
+
+            // If we just respawned a fresh Antigravity worker to recover from a
+            // stale in-memory model catalog cache, resume the still-open turn now.
+            if let Some(plan) = initial_respawn {
+                let mut cancelled_during_respawn = false;
+                let mut shutdown_during_respawn = false;
+                while let Ok(cmd) = commands.try_recv() {
+                    match cmd {
+                        CommandMessage::Cancel => cancelled_during_respawn = true,
+                        CommandMessage::Shutdown => {
+                            shutdown_during_respawn = true;
+                            break;
+                        }
+                        CommandMessage::RespawnForModelCache(_) => {}
+                        other => deferred_commands.push_back(other),
+                    }
+                }
+                if shutdown_during_respawn || cancelled_during_respawn {
+                    let _ = events.send(DriverEvent::Activity {
+                        id: Some(plan.activity_id),
+                        kind: ActivityKind::Tool,
+                        title: plan.activity_title,
+                        detail: None,
+                        complete: true,
+                    });
+                    let _ = events.send(DriverEvent::TurnFinished {
+                        success: true,
+                        summary: None,
+                    });
+                    if shutdown_during_respawn {
+                        return Ok(());
+                    }
+                } else if !model_applied {
+                    // Fresh worker still does not advertise the requested model
+                    // (e.g. genuinely retired upstream): close the turn cleanly without looping.
+                    let _ = events.send(DriverEvent::Activity {
+                        id: Some(plan.activity_id),
+                        kind: ActivityKind::Tool,
+                        title: plan.activity_title,
+                        detail: None,
+                        complete: true,
+                    });
+                    let _ = events.send(DriverEvent::TurnFinished {
+                        success: false,
+                        summary: Some(plan.failure_reason),
+                    });
+                } else {
+                    {
+                        let mut state = stream_state.lock();
+                        state.turn_id = plan.turn_id;
+                        state.turn_model_cache_retries_used = plan.next_attempt;
+                        state.turn_user_input_persisted = plan.user_input_persisted;
+                        state.turn_tools_seen = plan.turn_tools_seen;
+                        state.turn_produced_content = plan.turn_produced_content;
+                        state.turn_original_prompt = plan.original_prompt;
+                        state.active_retry_activity =
+                            Some((plan.activity_id.clone(), plan.activity_title.clone()));
+                    }
+                    if let Some(watcher) = agy_watcher.as_ref() {
+                        watcher.mark_foreground_start();
+                    }
+                    if let Err(error) = send_prompt(
+                        &connection,
+                        &session_id,
+                        plan.retry_prompt,
+                        PromptDispatchMode::ModelCacheRespawnRetry,
+                        &prompt_requests,
+                        &events,
+                        provider,
+                        &native_session_id,
+                        grok_title_home.clone(),
+                        title_refresh.clone(),
+                        stream_state.clone(),
+                        agy_watcher.clone(),
+                        command_tx.clone(),
+                        stall_config,
+                        retry_wake_tx.clone(),
+                    ) {
+                        let mut state = stream_state.lock();
+                        complete_active_retry_activity(&mut state, &events);
+                        drop(state);
+                        if let Some(watcher) = agy_watcher.as_ref() {
+                            watcher.on_foreground_settled(plan.turn_produced_content, true);
+                        }
+                        let detail = error.to_string();
+                        let _ = events.send(DriverEvent::Error(detail.clone()));
+                        let _ = events.send(DriverEvent::TurnFinished {
+                            success: false,
+                            summary: Some(detail),
+                        });
+                    }
+                }
+            }
+
             let mut next_watchdog_tick: Option<Instant> = None;
             enum LoopEvent {
                 Command(Result<CommandMessage, smol::channel::RecvError>),
@@ -1032,177 +1336,180 @@ async fn run_sdk_connection(
             }
 
             loop {
-                let pending_retry_due = stream_state
-                    .lock()
-                    .pending_stall_retry
-                    .as_ref()
-                    .map(|retry| retry.due_at);
-                let watch_stall = provider == ProviderKind::Antigravity
-                    && stall_config.is_enabled()
-                    && !prompt_requests.lock().is_empty();
-                let event = if watch_stall {
-                    let deadline = *next_watchdog_tick
-                        .get_or_insert_with(|| Instant::now() + stall_config.poll_interval);
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    smol::future::race(
-                        smol::future::race(
-                            async { LoopEvent::Command(commands.recv().await) },
-                            async {
-                                let _ = retry_wake_rx.recv().await;
-                                LoopEvent::RetryWake
-                            },
-                        ),
-                        async {
-                            smol::Timer::after(remaining).await;
-                            LoopEvent::WatchdogTick
-                        },
-                    )
-                    .await
-                } else if let Some(retry_due) = pending_retry_due {
-                    next_watchdog_tick = None;
-                    let remaining = retry_due.saturating_duration_since(Instant::now());
-                    smol::future::race(
-                        smol::future::race(
-                            async { LoopEvent::Command(commands.recv().await) },
-                            async {
-                                let _ = retry_wake_rx.recv().await;
-                                LoopEvent::RetryWake
-                            },
-                        ),
-                        async {
-                            smol::Timer::after(remaining).await;
-                            LoopEvent::RetryDue
-                        },
-                    )
-                    .await
+                let command = if let Some(command) = deferred_commands.pop_front() {
+                    command
                 } else {
-                    next_watchdog_tick = None;
-                    smol::future::race(
-                        async { LoopEvent::Command(commands.recv().await) },
-                        async {
-                            let _ = retry_wake_rx.recv().await;
-                            LoopEvent::RetryWake
-                        },
-                    )
-                    .await
-                };
-
-                let command = match event {
-                    LoopEvent::Command(Ok(command)) => command,
-                    LoopEvent::Command(Err(_)) => break,
-                    LoopEvent::RetryWake => continue,
-                    LoopEvent::RetryDue => {
-                        // Already-queued user commands (Cancel, Steer, Prompt, Shutdown)
-                        // always take precedence over dispatching a synthetic retry.
-                        if let Ok(command) = commands.try_recv() {
-                            command
-                        } else {
-                            enum RetryDueOutcome {
-                                Dispatch(PendingStallRetry),
-                                Abort {
-                                    user_cancelled: bool,
-                                    produced: bool,
-                                    failure_reason: String,
+                    let pending_retry_due = stream_state
+                        .lock()
+                        .pending_stall_retry
+                        .as_ref()
+                        .map(|retry| retry.due_at);
+                    let watch_stall = provider == ProviderKind::Antigravity
+                        && stall_config.is_enabled()
+                        && !prompt_requests.lock().is_empty();
+                    let event = if watch_stall {
+                        let deadline = *next_watchdog_tick
+                            .get_or_insert_with(|| Instant::now() + stall_config.poll_interval);
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        smol::future::race(
+                            smol::future::race(
+                                async { LoopEvent::Command(commands.recv().await) },
+                                async {
+                                    let _ = retry_wake_rx.recv().await;
+                                    LoopEvent::RetryWake
                                 },
-                                None,
-                            }
-                            let outcome = {
-                                let has_pending_prompts = !prompt_requests.lock().is_empty();
-                                let has_pending_blockers = !pending_permissions.lock().is_empty()
-                                    || !pending_user_inputs.lock().is_empty();
-                                let mut state = stream_state.lock();
-                                let Some(retry) = state.pending_stall_retry.take() else {
-                                    continue;
-                                };
-                                let eligible = retry.turn_id == state.turn_id
-                                    && !state.user_cancel_requested
-                                    && !state.connection_wedged
-                                    && !state.turn_produced_content
-                                    && !state.turn_tools_seen
-                                    && !has_pending_prompts
-                                    && !has_pending_blockers;
-                                if eligible {
-                                    RetryDueOutcome::Dispatch(retry)
-                                } else {
-                                    complete_active_retry_activity(&mut state, &events);
-                                    let user_cancelled = state.user_cancel_requested;
-                                    state.user_cancel_requested = false;
-                                    if !has_pending_prompts {
-                                        RetryDueOutcome::Abort {
-                                            user_cancelled,
-                                            produced: state.turn_produced_content,
-                                            failure_reason: retry.failure_reason,
+                            ),
+                            async {
+                                smol::Timer::after(remaining).await;
+                                LoopEvent::WatchdogTick
+                            },
+                        )
+                        .await
+                    } else if let Some(retry_due) = pending_retry_due {
+                        next_watchdog_tick = None;
+                        let remaining = retry_due.saturating_duration_since(Instant::now());
+                        smol::future::race(
+                            smol::future::race(
+                                async { LoopEvent::Command(commands.recv().await) },
+                                async {
+                                    let _ = retry_wake_rx.recv().await;
+                                    LoopEvent::RetryWake
+                                },
+                            ),
+                            async {
+                                smol::Timer::after(remaining).await;
+                                LoopEvent::RetryDue
+                            },
+                        )
+                        .await
+                    } else {
+                        next_watchdog_tick = None;
+                        smol::future::race(
+                            async { LoopEvent::Command(commands.recv().await) },
+                            async {
+                                let _ = retry_wake_rx.recv().await;
+                                LoopEvent::RetryWake
+                            },
+                        )
+                        .await
+                    };
+
+                    match event {
+                        LoopEvent::Command(Ok(command)) => command,
+                        LoopEvent::Command(Err(_)) => break,
+                        LoopEvent::RetryWake => continue,
+                        LoopEvent::RetryDue => {
+                            // Already-queued user commands (Cancel, Steer, Prompt, Shutdown)
+                            // always take precedence over dispatching a synthetic retry.
+                            if let Ok(command) = commands.try_recv() {
+                                command
+                            } else {
+                                enum RetryDueOutcome {
+                                    Dispatch(PendingStallRetry),
+                                    Abort {
+                                        user_cancelled: bool,
+                                        produced: bool,
+                                        failure_reason: String,
+                                    },
+                                    None,
+                                }
+                                let outcome = {
+                                    let has_pending_prompts = !prompt_requests.lock().is_empty();
+                                    let has_pending_blockers = !pending_permissions.lock().is_empty()
+                                        || !pending_user_inputs.lock().is_empty();
+                                    let mut state = stream_state.lock();
+                                    let Some(retry) = state.pending_stall_retry.take() else {
+                                        continue;
+                                    };
+                                    let eligible = retry.turn_id == state.turn_id
+                                        && !state.user_cancel_requested
+                                        && !state.connection_wedged
+                                        && !state.turn_produced_content
+                                        && !state.turn_tools_seen
+                                        && !has_pending_prompts
+                                        && !has_pending_blockers;
+                                    if eligible {
+                                        RetryDueOutcome::Dispatch(retry)
+                                    } else {
+                                        complete_active_retry_activity(&mut state, &events);
+                                        let user_cancelled = state.user_cancel_requested;
+                                        state.user_cancel_requested = false;
+                                        if !has_pending_prompts {
+                                            RetryDueOutcome::Abort {
+                                                user_cancelled,
+                                                produced: state.turn_produced_content,
+                                                failure_reason: retry.failure_reason,
+                                            }
+                                        } else {
+                                            RetryDueOutcome::None
                                         }
-                                    } else {
-                                        RetryDueOutcome::None
                                     }
-                                }
-                            };
-                            let retry = match outcome {
-                                RetryDueOutcome::Dispatch(retry) => retry,
-                                RetryDueOutcome::Abort {
-                                    user_cancelled,
-                                    produced,
-                                    failure_reason,
-                                } => {
-                                    if let Some(watcher) = agy_watcher.as_ref() {
-                                        watcher.on_foreground_settled(produced, !user_cancelled);
+                                };
+                                let retry = match outcome {
+                                    RetryDueOutcome::Dispatch(retry) => retry,
+                                    RetryDueOutcome::Abort {
+                                        user_cancelled,
+                                        produced,
+                                        failure_reason,
+                                    } => {
+                                        if let Some(watcher) = agy_watcher.as_ref() {
+                                            watcher.on_foreground_settled(produced, !user_cancelled);
+                                        }
+                                        if user_cancelled {
+                                            let _ = events.send(DriverEvent::TurnFinished {
+                                                success: true,
+                                                summary: None,
+                                            });
+                                        } else {
+                                            let _ = events.send(DriverEvent::Error(
+                                                failure_reason.clone(),
+                                            ));
+                                            let _ = events.send(DriverEvent::TurnFinished {
+                                                success: false,
+                                                summary: Some(failure_reason),
+                                            });
+                                        }
+                                        continue;
                                     }
-                                    if user_cancelled {
-                                        let _ = events.send(DriverEvent::TurnFinished {
-                                            success: true,
-                                            summary: None,
-                                        });
-                                    } else {
-                                        let _ = events.send(DriverEvent::Error(
-                                            failure_reason.clone(),
-                                        ));
-                                        let _ = events.send(DriverEvent::TurnFinished {
-                                            success: false,
-                                            summary: Some(failure_reason),
-                                        });
-                                    }
-                                    continue;
-                                }
-                                RetryDueOutcome::None => continue,
-                            };
-                            if let Some(watcher) = agy_watcher.as_ref() {
-                                watcher.mark_foreground_start();
-                            }
-                            if let Err(error) = send_prompt(
-                                &connection,
-                                &session_id,
-                                retry.prompt_text,
-                                PromptDispatchMode::StallAutoRetry,
-                                &prompt_requests,
-                                &events,
-                                provider,
-                                &native_session_id,
-                                grok_title_home.clone(),
-                                title_refresh.clone(),
-                                stream_state.clone(),
-                                agy_watcher.clone(),
-                                command_tx.clone(),
-                                stall_config,
-                                retry_wake_tx.clone(),
-                            ) {
-                                let mut state = stream_state.lock();
-                                complete_active_retry_activity(&mut state, &events);
-                                drop(state);
+                                    RetryDueOutcome::None => continue,
+                                };
                                 if let Some(watcher) = agy_watcher.as_ref() {
-                                    watcher.on_foreground_settled(false, true);
+                                    watcher.mark_foreground_start();
                                 }
-                                let detail = error.to_string();
-                                let _ = events.send(DriverEvent::Error(detail.clone()));
-                                let _ = events.send(DriverEvent::TurnFinished {
-                                    success: false,
-                                    summary: Some(detail),
-                                });
+                                if let Err(error) = send_prompt(
+                                    &connection,
+                                    &session_id,
+                                    retry.prompt_text,
+                                    PromptDispatchMode::StallAutoRetry,
+                                    &prompt_requests,
+                                    &events,
+                                    provider,
+                                    &native_session_id,
+                                    grok_title_home.clone(),
+                                    title_refresh.clone(),
+                                    stream_state.clone(),
+                                    agy_watcher.clone(),
+                                    command_tx.clone(),
+                                    stall_config,
+                                    retry_wake_tx.clone(),
+                                ) {
+                                    let mut state = stream_state.lock();
+                                    complete_active_retry_activity(&mut state, &events);
+                                    drop(state);
+                                    if let Some(watcher) = agy_watcher.as_ref() {
+                                        watcher.on_foreground_settled(false, true);
+                                    }
+                                    let detail = error.to_string();
+                                    let _ = events.send(DriverEvent::Error(detail.clone()));
+                                    let _ = events.send(DriverEvent::TurnFinished {
+                                        success: false,
+                                        summary: Some(detail),
+                                    });
+                                }
+                                continue;
                             }
-                            continue;
                         }
-                    }
-                    LoopEvent::WatchdogTick => {
+                        LoopEvent::WatchdogTick => {
                         next_watchdog_tick = None;
                         let now = Instant::now();
                         // Only query SQLite foreground fingerprint when the on-disk
@@ -1326,6 +1633,7 @@ async fn run_sdk_connection(
                                         let produced = state.produced_content;
                                         state.stall_cancel = None;
                                         state.pending_stall_retry = None;
+                                        state.pending_model_cache_respawn = None;
                                         state.settling_turn_id = None;
                                         complete_active_retry_activity(&mut state, &events);
                                         state.cancel_deadline = None;
@@ -1384,6 +1692,7 @@ async fn run_sdk_connection(
                         }
                         continue;
                     }
+                    }
                 };
 
                 match command {
@@ -1399,11 +1708,15 @@ async fn run_sdk_connection(
                         let superseded_open_turn = {
                             let mut state = stream_state.lock();
                             let had_retry = state.pending_stall_retry.take().is_some();
+                            let had_respawn = state.pending_model_cache_respawn.take().is_some();
                             let had_settling = state.settling_turn_id.take().is_some();
-                            if had_retry || had_settling {
+                            if had_retry || had_respawn || had_settling {
                                 complete_active_retry_activity(&mut state, &events);
                             }
-                            (had_retry || had_settling, state.turn_produced_content)
+                            (
+                                had_retry || had_respawn || had_settling,
+                                state.turn_produced_content,
+                            )
                         };
                         if superseded_open_turn.0 {
                             if let Some(watcher) = agy_watcher.as_ref() {
@@ -1457,6 +1770,7 @@ async fn run_sdk_connection(
                                 || state.cancel_deadline.is_some()
                                 || state.user_cancel_requested
                                 || state.settling_turn_id.is_some()
+                                || state.pending_model_cache_respawn.is_some()
                             {
                                 (false, true, false, false)
                             } else {
@@ -1551,6 +1865,7 @@ async fn run_sdk_connection(
                             let state = stream_state.lock();
                             state.connection_wedged
                                 || state.pending_stall_retry.is_some()
+                                || state.pending_model_cache_respawn.is_some()
                                 || state.settling_turn_id.is_some()
                         };
                         if provider != ProviderKind::Antigravity
@@ -1700,7 +2015,8 @@ async fn run_sdk_connection(
                             state.user_cancel_requested = true;
                             state.stall_cancel = None;
                             let had_retry = state.pending_stall_retry.take().is_some();
-                            if had_retry {
+                            let had_respawn = state.pending_model_cache_respawn.take().is_some();
+                            if had_retry || had_respawn {
                                 complete_active_retry_activity(&mut state, &events);
                             }
                             // Preserve any earlier watchdog deadline, or start a fresh
@@ -1711,7 +2027,11 @@ async fn run_sdk_connection(
                                     .cancel_deadline
                                     .get_or_insert_with(|| Instant::now() + stall_config.cancel_grace);
                             }
-                            (had_in_flight, had_retry, state.turn_produced_content)
+                            (
+                                had_in_flight,
+                                had_retry || had_respawn,
+                                state.turn_produced_content,
+                            )
                         };
                         if had_in_flight {
                             let _ = connection
@@ -1796,6 +2116,33 @@ async fn run_sdk_connection(
                             .await;
                         }
                     }
+                    CommandMessage::RespawnForModelCache(plan) => {
+                        let should_respawn = {
+                            let mut state = stream_state.lock();
+                            if state.pending_model_cache_respawn == Some(plan.turn_id)
+                                && state.turn_id == plan.turn_id
+                                && !state.user_cancel_requested
+                                && !state.connection_wedged
+                                && prompt_requests.lock().is_empty()
+                            {
+                                state.pending_model_cache_respawn = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_respawn {
+                            *respawn_out_inner.lock() = Some(RespawnContinuation {
+                                resume_session_id: native_session_id.clone(),
+                                model: current_model.clone(),
+                                reasoning_effort: current_effort.clone(),
+                                service_tier: current_tier.clone(),
+                                context_window: current_window.clone(),
+                                plan,
+                            });
+                            break;
+                        }
+                    }
                     CommandMessage::Shutdown => break,
                 }
             }
@@ -1803,7 +2150,8 @@ async fn run_sdk_connection(
             cancel_pending_user_inputs(&pending_user_inputs);
             Ok(())
         })
-        .await
+        .await?;
+    Ok(respawn_out.lock().take())
 }
 
 async fn establish_session(
@@ -2296,7 +2644,7 @@ async fn apply_model(
     service_tier: Option<&str>,
     context_window: Option<&str>,
     events: &DriverEventSender,
-) {
+) -> bool {
     let Some(model) = model else {
         if provider == ProviderKind::Antigravity
             && let Some(effort) = reasoning_effort.filter(|effort| !effort.is_empty())
@@ -2310,7 +2658,7 @@ async fn apply_model(
                 .block_task()
                 .await;
         }
-        return;
+        return true;
     };
     if provider == ProviderKind::Antigravity {
         if let Some(option) = config_options
@@ -2329,7 +2677,7 @@ async fn apply_model(
                     "errors.select_model",
                     error = error
                 )));
-                return;
+                return false;
             }
             if let Some(effort) = reasoning_effort.filter(|effort| !effort.is_empty()) {
                 let _ = connection
@@ -2341,7 +2689,7 @@ async fn apply_model(
                     .block_task()
                     .await;
             }
-            return;
+            return true;
         }
     }
     let cursor_model_option = (provider == ProviderKind::Cursor)
@@ -2376,6 +2724,7 @@ async fn apply_model(
                         "errors.select_model",
                         error = error
                     )));
+                    return false;
                 }
             }
             Err(error) => {
@@ -2383,9 +2732,10 @@ async fn apply_model(
                     "errors.select_model",
                     error = error
                 )));
+                return false;
             }
         }
-        return;
+        return true;
     }
 
     if provider == ProviderKind::Fx {
@@ -2407,7 +2757,7 @@ async fn apply_model(
                         "errors.select_model",
                         error = error
                     )));
-                    return;
+                    return false;
                 }
             }
         }
@@ -2416,14 +2766,14 @@ async fn apply_model(
                 "errors.select_model",
                 error = "Fx did not advertise its model configuration"
             )));
-            return;
+            return false;
         };
         if !session_config_select_values(option).contains(&model) {
             let _ = events.send(DriverEvent::Error(tr!(
                 "errors.select_model",
                 error = format!("Fx did not advertise model {model}")
             )));
-            return;
+            return false;
         }
         if let Err(error) = connection
             .send_request(SetSessionConfigOptionRequest::new(
@@ -2438,8 +2788,9 @@ async fn apply_model(
                 "errors.select_model",
                 error = error
             )));
+            return false;
         }
-        return;
+        return true;
     }
 
     // Grok, Kimi, and Cursor agents that do not advertise a model config
@@ -2455,7 +2806,7 @@ async fn apply_model(
                 "errors.select_model",
                 error = error
             )));
-            return;
+            return false;
         }
     };
     if let Err(error) = connection.send_request(request).block_task().await {
@@ -2463,7 +2814,7 @@ async fn apply_model(
             "errors.select_model",
             error = error
         )));
-        return;
+        return false;
     }
     if provider != ProviderKind::Grok
         && let Some(effort) = reasoning_effort
@@ -2479,6 +2830,7 @@ async fn apply_model(
             .block_task()
             .await;
     }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2511,16 +2863,19 @@ fn send_prompt(
             PromptDispatchMode::UserTurn => {
                 state.turn_id = state.turn_id.wrapping_add(1);
                 state.turn_stall_retries_used = 0;
+                state.turn_model_cache_retries_used = 0;
                 state.turn_tools_seen = false;
                 state.turn_produced_content = false;
                 state.turn_user_input_persisted = false;
                 state.turn_original_prompt = Some(text.clone());
                 state.pending_stall_retry = None;
+                state.pending_model_cache_respawn = None;
                 state.settling_turn_id = None;
                 state.active_retry_activity = None;
             }
-            PromptDispatchMode::StallAutoRetry => {
+            PromptDispatchMode::StallAutoRetry | PromptDispatchMode::ModelCacheRespawnRetry => {
                 state.settling_turn_id = None;
+                state.pending_model_cache_respawn = None;
             }
             PromptDispatchMode::Steer => {
                 state.turn_original_prompt = Some(text.clone());
@@ -2528,6 +2883,7 @@ fn send_prompt(
         }
         if is_fresh_turn {
             state.produced_content = false;
+            state.saw_unknown_model_key_notice = false;
             state.tools.clear();
             state.unattributed_tool_active = false;
             state.stall_cancel = None;
@@ -2579,12 +2935,15 @@ fn send_prompt(
                 let turn_produced_content = state.turn_produced_content;
                 let turn_tools_seen = state.turn_tools_seen;
                 let retries_used = state.turn_stall_retries_used;
+                let model_cache_retries_used = state.turn_model_cache_retries_used;
+                let saw_unknown_model_key_notice = state.saw_unknown_model_key_notice;
                 let user_input_persisted = state.turn_user_input_persisted;
                 let stall_cancel = state.stall_cancel.take();
                 let user_cancel = state.user_cancel_requested;
                 let turn_id = state.turn_id;
                 let original_prompt = state.turn_original_prompt.clone();
                 state.settling_turn_id = Some(turn_id);
+                state.saw_unknown_model_key_notice = false;
                 state.cancel_deadline = None;
                 state.user_cancel_requested = false;
                 state.turn_phase = AcpTurnPhase::Idle;
@@ -2597,6 +2956,8 @@ fn send_prompt(
                     turn_produced_content,
                     turn_tools_seen,
                     retries_used,
+                    model_cache_retries_used,
+                    saw_unknown_model_key_notice,
                     user_input_persisted,
                     stall_cancel,
                     user_cancel,
@@ -2613,12 +2974,128 @@ fn send_prompt(
             turn_produced_content,
             turn_tools_seen,
             retries_used,
+            model_cache_retries_used,
+            saw_unknown_model_key_notice,
             user_input_persisted,
             stall_cancel,
             user_cancel,
             original_prompt,
         )) = settled
         {
+            let rpc_unknown_model_error = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .filter(|msg| is_antigravity_unknown_model_key_error(msg));
+
+            if provider == ProviderKind::Antigravity
+                && !user_cancel
+                && (saw_unknown_model_key_notice || rpc_unknown_model_error.is_some())
+            {
+                let inspection = match agy_watcher.as_ref() {
+                    Some(watcher) => {
+                        let inspect_watcher = watcher.clone();
+                        Some(
+                            smol::unblock(move || inspect_watcher.inspect_foreground_attempt())
+                                .await,
+                        )
+                    }
+                    None => None,
+                };
+                let confirmed_error = rpc_unknown_model_error.clone().or_else(|| {
+                    inspection
+                        .as_ref()
+                        .and_then(|insp| insp.native_failure.as_ref())
+                        .filter(|msg| is_antigravity_unknown_model_key_error(msg))
+                        .cloned()
+                });
+                let sql_has_user_input = user_input_persisted
+                    || inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.has_user_input_step);
+                let had_prior_output_or_tools = turn_tools_seen
+                    || inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.has_tool_or_planner_output);
+                let decision = decide_model_cache_respawn(&ModelCacheRespawnInput {
+                    provider,
+                    confirmed_error: confirmed_error.as_deref(),
+                    user_cancel,
+                    retries_used: model_cache_retries_used,
+                    max_model_cache_retries: stall_config.max_model_cache_retries,
+                    has_live_detached_work: inspection
+                        .as_ref()
+                        .is_some_and(|insp| insp.has_live_detached_work),
+                    sql_db_readable: inspection.as_ref().map(|insp| insp.db_readable),
+                    rpc_error_confirmed: rpc_unknown_model_error.is_some(),
+                    sql_has_user_input,
+                    had_prior_output_or_tools,
+                    original_prompt: original_prompt.as_deref(),
+                });
+                if let ModelCacheRespawnDecision::Respawn {
+                    next_attempt,
+                    prompt_text,
+                    failure_reason,
+                } = decision
+                {
+                    let mut state = stream_state.lock();
+                    if state.turn_id != turn_id || state.settling_turn_id != Some(turn_id) {
+                        return Ok(());
+                    }
+                    state.settling_turn_id = None;
+                    if sql_has_user_input {
+                        state.turn_user_input_persisted = true;
+                    }
+                    if state.user_cancel_requested {
+                        state.user_cancel_requested = false;
+                        complete_active_retry_activity(&mut state, &callback_events);
+                        drop(state);
+                        if let Some(watcher) = agy_watcher.as_ref() {
+                            watcher.on_foreground_settled(produced, false);
+                        }
+                        let _ = callback_events.send(DriverEvent::TurnFinished {
+                            success: true,
+                            summary: None,
+                        });
+                        return Ok(());
+                    }
+                    if !state.connection_wedged && callback_requests.lock().is_empty() {
+                        state.turn_model_cache_retries_used = next_attempt;
+                        state.pending_model_cache_respawn = Some(turn_id);
+                        let activity_id = format!("agy-model-cache-retry:{native_session_id}");
+                        let activity_title = tr!(
+                            "activity.antigravity_model_cache_retrying",
+                            attempt = next_attempt,
+                            max = stall_config.max_model_cache_retries
+                        );
+                        state.active_retry_activity =
+                            Some((activity_id.clone(), activity_title.clone()));
+                        let plan = ModelCacheRespawnPlan {
+                            turn_id,
+                            next_attempt,
+                            retry_prompt: prompt_text,
+                            activity_id: activity_id.clone(),
+                            activity_title: activity_title.clone(),
+                            failure_reason,
+                            user_input_persisted: state.turn_user_input_persisted,
+                            turn_tools_seen: state.turn_tools_seen,
+                            turn_produced_content: state.turn_produced_content,
+                            original_prompt: state.turn_original_prompt.clone(),
+                        };
+                        drop(state);
+                        let _ = callback_events.send(DriverEvent::Activity {
+                            id: Some(activity_id),
+                            kind: ActivityKind::Tool,
+                            title: activity_title,
+                            detail: None,
+                            complete: false,
+                        });
+                        let _ = command_tx.try_send(CommandMessage::RespawnForModelCache(plan));
+                        return Ok(());
+                    }
+                }
+            }
+
             if provider == ProviderKind::Antigravity && stall_cancel.is_some() && !user_cancel {
                 let response_ok_retryable_stop = matches!(
                     &result,
@@ -2743,7 +3220,8 @@ fn send_prompt(
             let stall_failure = (!effective_user_cancel)
                 .then(|| stall_cancel.map(|stall| stall.reason))
                 .flatten();
-            let prompt_failed = result.is_err() || stall_failure.is_some();
+            let prompt_failed =
+                result.is_err() || stall_failure.is_some() || saw_unknown_model_key_notice;
             let err_is_invalid_media = result
                 .as_ref()
                 .err()
@@ -3323,6 +3801,15 @@ fn handle_session_update(
     {
         return Ok(());
     }
+    let is_model_cache_notice = provider == ProviderKind::Antigravity
+        && kind == Some("agent_message_chunk")
+        && update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .is_some_and(is_antigravity_unknown_model_key_notice);
+    if is_model_cache_notice {
+        state.saw_unknown_model_key_notice = true;
+    }
     if matches!(
         kind,
         Some(
@@ -3338,7 +3825,9 @@ fn handle_session_update(
         if matches!(kind, Some("tool_call" | "tool_call_update")) {
             state.turn_tools_seen = true;
         }
-        complete_active_retry_activity(state, events);
+        if !is_model_cache_notice {
+            complete_active_retry_activity(state, events);
+        }
     }
     match kind {
         Some("agent_message_chunk") => {
@@ -3470,6 +3959,13 @@ struct AcpStreamState {
     turn_id: u64,
     /// Number of automatic stall retries already consumed in the current user turn.
     turn_stall_retries_used: u8,
+    /// Number of automatic worker-respawn retries consumed in the current user turn
+    /// for transient Antigravity `unknown model key MODEL_PLACEHOLDER_*` cache errors.
+    turn_model_cache_retries_used: u8,
+    /// Hint set when an Antigravity `agent_message_chunk` carries the `⚠ ... unknown
+    /// model key MODEL_PLACEHOLDER_*: model not found` notice so SQLite terminal error
+    /// inspection runs even though `produced_content` became true.
+    saw_unknown_model_key_notice: bool,
     /// True if any tool call started during the current user turn (persists even
     /// after `tools` empties on completion so completed tools veto auto-retry).
     turn_tools_seen: bool,
@@ -3486,6 +3982,9 @@ struct AcpStreamState {
     settling_turn_id: Option<u64>,
     /// Scheduled automatic continuation retry awaiting its backoff timer.
     pending_stall_retry: Option<PendingStallRetry>,
+    /// Set when a model-cache respawn retry has been handed off to the main loop,
+    /// fencing late notifications, permissions, and steers until the old worker exits.
+    pending_model_cache_respawn: Option<u64>,
     /// In-flight UI activity `(id, title)` representing an active stall auto-retry,
     /// completed once output resumes or the turn settles.
     active_retry_activity: Option<(String, String)>,
@@ -4941,6 +5440,7 @@ for raw in sys.stdin:
             poll_interval: Duration::from_secs(2),
             max_auto_retries: 1,
             retry_backoff: Duration::from_secs(2),
+            max_model_cache_retries: 1,
         };
         let t0 = Instant::now();
         let mut state = AcpStreamState {
@@ -5371,5 +5871,123 @@ for raw in sys.stdin:
         );
         let first_stall = format_stall_failure_reason(180, 0);
         assert_ne!(first_stall, "session.antigravity_stream_stalled");
+    }
+
+    #[test]
+    fn antigravity_model_cache_error_matching_and_respawn_decision_matrix() {
+        let exec_err =
+            "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found";
+        let construct_err =
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found";
+        assert!(is_antigravity_unknown_model_key_error(exec_err));
+        assert!(is_antigravity_unknown_model_key_error(construct_err));
+        assert!(is_antigravity_unknown_model_key_notice(&format!(
+            "\n⚠ {exec_err}\n"
+        )));
+        assert!(!is_antigravity_unknown_model_key_notice(exec_err));
+        assert!(!is_antigravity_unknown_model_key_error(
+            "429 quota exceeded"
+        ));
+
+        let base = || ModelCacheRespawnInput {
+            provider: ProviderKind::Antigravity,
+            confirmed_error: Some(exec_err),
+            user_cancel: false,
+            retries_used: 0,
+            max_model_cache_retries: 1,
+            has_live_detached_work: false,
+            sql_db_readable: Some(true),
+            rpc_error_confirmed: false,
+            sql_has_user_input: true,
+            had_prior_output_or_tools: false,
+            original_prompt: Some("continue debugging"),
+        };
+
+        // 1. Confirmed SQLite error with persisted user step -> respawn with continuation.
+        assert_eq!(
+            decide_model_cache_respawn(&base()),
+            ModelCacheRespawnDecision::Respawn {
+                next_attempt: 1,
+                prompt_text: AGY_MODEL_CACHE_RESPAWN_CONTINUATION_PROMPT.to_owned(),
+                failure_reason: exec_err.to_owned(),
+            }
+        );
+
+        // 2. Mid-turn crash after tools completed -> respawn with continuation.
+        let mut mid_turn = base();
+        mid_turn.sql_has_user_input = false;
+        mid_turn.had_prior_output_or_tools = true;
+        assert_eq!(
+            decide_model_cache_respawn(&mid_turn),
+            ModelCacheRespawnDecision::Respawn {
+                next_attempt: 1,
+                prompt_text: AGY_MODEL_CACHE_RESPAWN_CONTINUATION_PROMPT.to_owned(),
+                failure_reason: exec_err.to_owned(),
+            }
+        );
+
+        // 3. Turn-start crash before user step persisted -> resend original prompt.
+        let mut no_persisted_user = base();
+        no_persisted_user.sql_has_user_input = false;
+        assert_eq!(
+            decide_model_cache_respawn(&no_persisted_user),
+            ModelCacheRespawnDecision::Respawn {
+                next_attempt: 1,
+                prompt_text: "continue debugging".to_owned(),
+                failure_reason: exec_err.to_owned(),
+            }
+        );
+
+        // 4. Budget exhausted, disabled, user cancel, detached background work,
+        //    unreadable DB (without RPC err), or non-Antigravity -> DoNotRespawn.
+        let mut exhausted = base();
+        exhausted.retries_used = 1;
+        assert_eq!(
+            decide_model_cache_respawn(&exhausted),
+            ModelCacheRespawnDecision::DoNotRespawn
+        );
+
+        let mut disabled = base();
+        disabled.max_model_cache_retries = 0;
+        assert_eq!(
+            decide_model_cache_respawn(&disabled),
+            ModelCacheRespawnDecision::DoNotRespawn
+        );
+
+        let mut user_cancelled = base();
+        user_cancelled.user_cancel = true;
+        assert_eq!(
+            decide_model_cache_respawn(&user_cancelled),
+            ModelCacheRespawnDecision::DoNotRespawn
+        );
+
+        let mut detached = base();
+        detached.has_live_detached_work = true;
+        assert_eq!(
+            decide_model_cache_respawn(&detached),
+            ModelCacheRespawnDecision::DoNotRespawn
+        );
+
+        let mut unreadable = base();
+        unreadable.sql_db_readable = Some(false);
+        assert_eq!(
+            decide_model_cache_respawn(&unreadable),
+            ModelCacheRespawnDecision::DoNotRespawn
+        );
+
+        let mut other_provider = base();
+        other_provider.provider = ProviderKind::Cursor;
+        assert_eq!(
+            decide_model_cache_respawn(&other_provider),
+            ModelCacheRespawnDecision::DoNotRespawn
+        );
+
+        // 5. Locale key for model-cache respawn activity resolves cleanly.
+        let activity_title = tr!(
+            "activity.antigravity_model_cache_retrying",
+            attempt = 1,
+            max = 1
+        );
+        assert_ne!(activity_title, "activity.antigravity_model_cache_retrying");
     }
 }

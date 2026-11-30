@@ -427,6 +427,7 @@ activity.compacted_context: コンテキストを圧縮しました
 activity.compaction_failed: コンテキストの圧縮に失敗しました
 activity.provider_retrying: リクエストを再試行しています
 activity.antigravity_stall_retrying: "Antigravity の応答ストリームが停止しました（%{seconds}秒）— 自動再試行中（%{attempt}/%{max}）…"
+activity.antigravity_model_cache_retrying: "Antigravity のモデルキャッシュが不整合です — 再接続して再試行中（%{attempt}/%{max}）…"
 activity.provider_service_waiting: "%{provider} サービスを待機しています"
 activity.provider_service_reconnected: "%{provider} サービスに再接続しました"
 activity.background_shell: バックグラウンドシェル
