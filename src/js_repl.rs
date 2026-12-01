@@ -19,6 +19,8 @@ use serde_json::{Map, Value as JsonValue, json};
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_EXECUTION_TIMEOUT_MS: u64 = 30_000;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const SKILL_PATH_ENV: &str = "WAKU_JS_REPL_SKILL_PATH";
+const SKILL_INSTRUCTIONS_GUIDANCE: &str = "Before first Computer Use call, read this MCP server's `instructions.md` (`waku_js_repl/instructions.md`) for the complete Cua Driver method signatures and usage examples.";
 
 // Instructions for Waku's persistent QuickJS runtime and its jsRepl helpers.
 const SERVER_INSTRUCTIONS: &str = "Use `js` to run JavaScript in the persistent QuickJS kernel. When a skill or prompt says to use `waku_js_repl`, call this server's `js` execution tool. Calls default to a 30000 ms (30 seconds) timeout when `timeout_ms` is omitted. The runtime exposes `jsRepl.cwd`, `jsRepl.homeDir`, `jsRepl.tmpDir`, `jsRepl.requestMeta`, `jsRepl.setResponseMeta(...)`, and `await jsRepl.emitImage(...)`. Top-level bindings persist across `js` calls until `js_reset`; do not redeclare existing `const` or `let` names. Reuse existing bindings, use top-level `var` for reusable state that may be assigned again, or choose a fresh descriptive name.";
@@ -274,7 +276,58 @@ impl ReplHost {
     }
 }
 
+fn configured_skill_path() -> Option<PathBuf> {
+    std::env::var_os(SKILL_PATH_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn strip_yaml_frontmatter(markdown: &str) -> &str {
+    let Some(rest) = markdown
+        .strip_prefix("---\n")
+        .or_else(|| markdown.strip_prefix("---\r\n"))
+    else {
+        return markdown.trim();
+    };
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return rest[offset..].trim();
+        }
+    }
+    markdown.trim()
+}
+
+fn read_skill_body(skill_path: Option<&Path>) -> Option<String> {
+    let path = skill_path?;
+    let raw = fs::read_to_string(path).ok()?;
+    let body = strip_yaml_frontmatter(&raw);
+    (!body.is_empty()).then(|| body.to_owned())
+}
+
+fn server_instructions_with_skill(skill_path: Option<&Path>) -> String {
+    match read_skill_body(skill_path) {
+        Some(body) => format!("{SERVER_INSTRUCTIONS}\n\n{body}"),
+        None => SERVER_INSTRUCTIONS.to_owned(),
+    }
+}
+
+fn js_tool_description_with_skill(skill_path: Option<&Path>) -> String {
+    let base = JS_TOOL_DESCRIPTION.trim();
+    if read_skill_body(skill_path).is_some() {
+        format!("{base} {SKILL_INSTRUCTIONS_GUIDANCE}")
+    } else {
+        base.to_owned()
+    }
+}
+
 fn initialize_result() -> JsonValue {
+    let skill_path = configured_skill_path();
+    initialize_result_with_skill(skill_path.as_deref())
+}
+
+fn initialize_result_with_skill(skill_path: Option<&Path>) -> JsonValue {
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {"tools": {"listChanged": false}},
@@ -282,15 +335,20 @@ fn initialize_result() -> JsonValue {
             "name": "waku_js_repl",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": SERVER_INSTRUCTIONS
+        "instructions": server_instructions_with_skill(skill_path)
     })
 }
 
 fn tool_definitions() -> Vec<JsonValue> {
+    let skill_path = configured_skill_path();
+    tool_definitions_with_skill(skill_path.as_deref())
+}
+
+fn tool_definitions_with_skill(skill_path: Option<&Path>) -> Vec<JsonValue> {
     vec![
         json!({
             "name": "js",
-            "description": JS_TOOL_DESCRIPTION.trim(),
+            "description": js_tool_description_with_skill(skill_path),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1237,6 +1295,51 @@ mod tests {
         assert!(JS_TOOL_DESCRIPTION.contains("jsRepl.write"));
         assert!(!SERVER_INSTRUCTIONS.contains("js_add_node_module_dir"));
         assert!(JS_TOOL_DESCRIPTION.contains("Module imports are not supported"));
+    }
+
+    #[test]
+    fn skill_path_appends_stripped_skill_body_to_instructions_and_guides_js_tool() {
+        let root =
+            std::env::temp_dir().join(format!("waku-js-repl-skill-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let skill = root.join("SKILL.md");
+        fs::write(
+            &skill,
+            "---\nname: waku-computer-use\ndescription: Test\n---\n\n# Waku Computer Use\nUse `cua.list_apps()`.\n",
+        )
+        .unwrap();
+
+        let without_skill = initialize_result_with_skill(None);
+        assert_eq!(without_skill["instructions"], SERVER_INSTRUCTIONS);
+        assert_eq!(
+            tool_definitions_with_skill(None)[0]["description"],
+            JS_TOOL_DESCRIPTION.trim()
+        );
+
+        let with_skill = initialize_result_with_skill(Some(&skill));
+        let instructions = with_skill["instructions"].as_str().unwrap();
+        assert!(instructions.starts_with(SERVER_INSTRUCTIONS));
+        assert!(instructions.contains("# Waku Computer Use"));
+        assert!(instructions.contains("cua.list_apps()"));
+        assert!(!instructions.contains("name: waku-computer-use"));
+
+        let description = tool_definitions_with_skill(Some(&skill))[0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(description.contains("instructions.md"));
+
+        let missing = root.join("missing.md");
+        assert_eq!(
+            initialize_result_with_skill(Some(&missing))["instructions"],
+            SERVER_INSTRUCTIONS
+        );
+        assert_eq!(
+            tool_definitions_with_skill(Some(&missing))[0]["description"],
+            JS_TOOL_DESCRIPTION.trim()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

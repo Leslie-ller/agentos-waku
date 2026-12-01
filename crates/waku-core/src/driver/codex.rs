@@ -218,6 +218,51 @@ fn configure_computer_use_command(command: &mut Command, config: Option<&CodexCo
     }
 }
 
+/// Returns `true` when `config.toml` explicitly configures an enabled native
+/// `mcp_servers.node_repl` backed by an existing executable (for example, the
+/// official ChatGPT / Codex Computer Use runtime). In that case, Waku leaves
+/// Codex's native stack intact instead of overriding it with `waku_js_repl`.
+fn config_has_active_native_node_repl(
+    toml_content: &str,
+    command_exists: impl Fn(&Path) -> bool,
+) -> bool {
+    let Ok(root) = toml::from_str::<toml::Table>(toml_content) else {
+        return false;
+    };
+    let Some(node_repl) = root
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .and_then(|servers| servers.get("node_repl"))
+        .and_then(toml::Value::as_table)
+    else {
+        return false;
+    };
+    if node_repl.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+        return false;
+    }
+    let Some(command) = node_repl
+        .get("command")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && *command != "/usr/bin/true")
+    else {
+        return false;
+    };
+    command_exists(Path::new(command))
+}
+
+fn codex_profile_has_native_node_repl() -> bool {
+    let Ok(Some(profile)) =
+        crate::agent_profiles::resolve_isolated_profile(crate::model::ProviderKind::Codex)
+    else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(profile.directory.join("config.toml")) else {
+        return false;
+    };
+    config_has_active_native_node_repl(&content, |path| path.is_file())
+}
+
 impl CodexDriver {
     #[cfg(test)]
     pub fn start(options: DriverStartOptions, events: DriverEventSender) -> anyhow::Result<Self> {
@@ -251,7 +296,8 @@ impl CodexDriver {
             }
             None => None,
         };
-        let computer_use = computer_use_enabled
+        let use_waku_computer_use = computer_use_enabled && !codex_profile_has_native_node_repl();
+        let computer_use = use_waku_computer_use
             .then(CodexComputerUseConfig::load)
             .transpose()?;
         let computer_use_skill_root = computer_use
@@ -3311,6 +3357,38 @@ mod tests {
                 .get_envs()
                 .any(|(name, _)| { name.to_string_lossy() == "WAKU_COMPUTER_USE_SERVER" })
         );
+    }
+
+    #[test]
+    fn native_node_repl_detection_preserves_valid_codex_config_and_ignores_invalid_entries() {
+        let active = r#"
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+args = []
+"#;
+        assert!(config_has_active_native_node_repl(active, |_| true));
+        assert!(!config_has_active_native_node_repl(active, |_| false));
+
+        let disabled = r#"
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+enabled = false
+"#;
+        assert!(!config_has_active_native_node_repl(disabled, |_| true));
+
+        let sentinel = r#"
+[mcp_servers.node_repl]
+command = "/usr/bin/true"
+"#;
+        assert!(!config_has_active_native_node_repl(sentinel, |_| true));
+        assert!(!config_has_active_native_node_repl(
+            "cli_auth_credentials_store = \"file\"\n",
+            |_| true
+        ));
+        assert!(!config_has_active_native_node_repl(
+            "not valid [toml",
+            |_| true
+        ));
     }
 
     #[test]

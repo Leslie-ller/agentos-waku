@@ -40,6 +40,9 @@ pub(super) enum HeadlessComputerUseConfig {
         auth_path: Option<PathBuf>,
         rules: String,
     },
+    Antigravity {
+        base: computer_use_runtime::ComputerUseConfig,
+    },
 }
 
 pub(super) struct HeadlessComputerUseRuntime {
@@ -52,6 +55,9 @@ impl HeadlessComputerUseRuntime {
         let runtime = computer_use_runtime::ComputerUseRuntime::start(events)?;
         let config = match provider {
             ProviderKind::Grok => build_grok_computer_use_config(runtime.config.clone())?,
+            ProviderKind::Antigravity => HeadlessComputerUseConfig::Antigravity {
+                base: runtime.config.clone(),
+            },
             _ => return Err(anyhow!("Computer Use is not supported by this driver")),
         };
         Ok(Self { runtime, config })
@@ -64,8 +70,37 @@ impl HeadlessComputerUseRuntime {
     pub(super) fn grok_home(&self) -> Option<&Path> {
         match &self.config {
             HeadlessComputerUseConfig::Grok { grok_home, .. } => Some(grok_home),
+            HeadlessComputerUseConfig::Antigravity { .. } => None,
         }
     }
+
+    pub(super) fn antigravity_config(&self) -> Option<&computer_use_runtime::ComputerUseConfig> {
+        match &self.config {
+            HeadlessComputerUseConfig::Antigravity { base } => Some(base),
+            HeadlessComputerUseConfig::Grok { .. } => None,
+        }
+    }
+}
+
+/// Environment variables passed to the `waku_js_repl` stdio MCP server when
+/// attached to an Antigravity ACP session.
+pub(super) fn antigravity_computer_use_mcp_env(
+    base: &computer_use_runtime::ComputerUseConfig,
+) -> Vec<(String, String)> {
+    vec![
+        (
+            "WAKU_COMPUTER_USE_SERVER".to_owned(),
+            base.server_path.display().to_string(),
+        ),
+        (
+            "WAKU_COMPUTER_USE_PROCESS_DIRECTORY".to_owned(),
+            base.process_directory.display().to_string(),
+        ),
+        (
+            "WAKU_JS_REPL_SKILL_PATH".to_owned(),
+            base.skill_path.display().to_string(),
+        ),
+    ]
 }
 
 fn build_grok_computer_use_config(
@@ -493,6 +528,34 @@ mod tests {
         assert_eq!(
             environment.get("GROK_AUTH_PATH"),
             Some(&"/Users/test/.grok/auth.json".into())
+        );
+    }
+
+    #[test]
+    fn antigravity_computer_use_uses_mcp_env_without_grok_launch_overrides() {
+        let base = computer_use_config();
+        let config = HeadlessComputerUseConfig::Antigravity { base: base.clone() };
+        let (arguments, launch_env) = grok_computer_use_launch_configuration(Some(&config));
+        assert!(arguments.is_empty());
+        assert!(launch_env.is_empty());
+
+        let env = antigravity_computer_use_mcp_env(&base)
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            env.get("WAKU_COMPUTER_USE_SERVER"),
+            Some(&"/tmp/Waku Computer Use".into())
+        );
+        assert_eq!(
+            env.get("WAKU_COMPUTER_USE_PROCESS_DIRECTORY"),
+            Some(&"/tmp/waku-computer-use/session".into())
+        );
+        assert_eq!(
+            env.get("WAKU_JS_REPL_SKILL_PATH"),
+            Some(
+                &"/Applications/Waku.app/Contents/Resources/skills/waku-computer-use/SKILL.md"
+                    .into()
+            )
         );
     }
 

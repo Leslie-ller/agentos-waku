@@ -231,7 +231,7 @@ providers.checked_minutes_ago: "%{count} 分前に確認済み"
 providers.checked_hours_ago: "%{count} 時間前に確認済み"
 
 computer_use.allow_apps: Waku にアプリの操作を許可
-computer_use.availability: コンピュータ操作は Codex、OpenCode、Grok、Pi で利用できます
+computer_use.availability: コンピュータ操作は Codex、Antigravity、OpenCode、Grok、Pi で利用できます
 computer_use.desktop_access: デスクトップのアクセス権
 computer_use.windows_access_description: 現在の Windows デスクトップセッションでアプリを操作します。管理者権限で実行中のアプリやセキュリティで保護されたデスクトップへのアクセスは Windows により制限される場合があります。
 computer_use.linux_access_description: 現在の Linux デスクトップセッションでアプリを操作します。画面の取得と入力の対応状況は、コンポジターとアクセシビリティサービスによって異なります。

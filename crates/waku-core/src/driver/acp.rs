@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, Implementation,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, PromptResponse, RequestId,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, EnvVariable,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer,
+    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest, PromptResponse,
+    RequestId, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
     SessionModeId, SessionModeState, SessionNotification, SetSessionConfigOptionRequest,
@@ -176,9 +176,36 @@ impl AcpDriver {
         let agy_native_acp_streams_wakeups = provider == ProviderKind::Antigravity
             && crate::agent_profiles::is_antigravity_cli_binary(&binary);
         let launch = launch_for(provider, &binary, mode, reasoning_effort.as_deref())?;
-        let computer_use = (provider == ProviderKind::Grok && computer_use_enabled)
-            .then(|| super::support::HeadlessComputerUseRuntime::start(provider, events.clone()))
-            .transpose()?;
+        let computer_use = if !computer_use_enabled {
+            None
+        } else {
+            match provider {
+                ProviderKind::Grok => Some(super::support::HeadlessComputerUseRuntime::start(
+                    provider,
+                    events.clone(),
+                )?),
+                ProviderKind::Antigravity => {
+                    match super::support::HeadlessComputerUseRuntime::start(
+                        provider,
+                        events.clone(),
+                    ) {
+                        Ok(runtime) => Some(runtime),
+                        Err(error) => {
+                            eprintln!(
+                                "Antigravity: Waku Computer Use unavailable, continuing without it: {error}"
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        let computer_use_config = computer_use.as_ref().map(|runtime| runtime.config.clone());
+        let antigravity_computer_use = computer_use
+            .as_ref()
+            .and_then(super::support::HeadlessComputerUseRuntime::antigravity_config)
+            .cloned();
         let grok_title_home = computer_use
             .as_ref()
             .and_then(super::support::HeadlessComputerUseRuntime::grok_home)
@@ -189,7 +216,7 @@ impl AcpDriver {
             &binary,
             &cwd,
             launch,
-            computer_use.as_ref().map(|runtime| &runtime.config),
+            computer_use_config.as_ref(),
             stderr_lines.clone(),
         )?;
         let (commands, command_rx) = smol::channel::unbounded();
@@ -241,7 +268,7 @@ impl AcpDriver {
                                         &binary,
                                         &cwd,
                                         launch,
-                                        None,
+                                        computer_use_config.as_ref(),
                                         stderr_lines_loop.clone(),
                                     )
                                     .map_err(|err| {
@@ -269,6 +296,7 @@ impl AcpDriver {
                                 cur_resume_id.clone(),
                                 cur_fork_context.take(),
                                 mcp_companion.clone(),
+                                antigravity_computer_use.clone(),
                                 grok_title_home.clone(),
                                 agy_native_acp_streams_wakeups,
                                 cur_respawn.take(),
@@ -918,6 +946,31 @@ fn evaluate_antigravity_stall(
 
 type PendingPromptRequests = Arc<Mutex<PendingPrompts>>;
 
+fn build_acp_mcp_servers(
+    mcp_companion: Option<crate::mcp_companion::McpCompanionLaunch>,
+    antigravity_computer_use: Option<&super::computer_use::ComputerUseConfig>,
+) -> Vec<McpServer> {
+    let mut mcp_servers: Vec<McpServer> = mcp_companion
+        .into_iter()
+        .map(|companion| {
+            McpServer::Stdio(
+                McpServerStdio::new(companion.server_name, companion.executable)
+                    .args(companion.args),
+            )
+        })
+        .collect();
+    if let Some(computer_use) = antigravity_computer_use {
+        let env = super::support::antigravity_computer_use_mcp_env(computer_use)
+            .into_iter()
+            .map(|(name, value)| EnvVariable::new(name, value))
+            .collect();
+        mcp_servers.push(McpServer::Stdio(
+            McpServerStdio::new("waku_js_repl", &computer_use.repl_path).env(env),
+        ));
+    }
+    mcp_servers
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_sdk_connection(
     agent: AcpAgent,
@@ -931,6 +984,7 @@ async fn run_sdk_connection(
     resume_session_id: Option<String>,
     fork_context: Option<String>,
     mcp_companion: Option<crate::mcp_companion::McpCompanionLaunch>,
+    antigravity_computer_use: Option<super::computer_use::ComputerUseConfig>,
     grok_title_home: Option<std::path::PathBuf>,
     agy_native_acp_streams_wakeups: bool,
     initial_respawn: Option<ModelCacheRespawnPlan>,
@@ -1147,15 +1201,8 @@ async fn run_sdk_connection(
                 )
                 .block_task()
                 .await?;
-            let mcp_servers: Vec<McpServer> = mcp_companion
-                .into_iter()
-                .map(|companion| {
-                    McpServer::Stdio(
-                        McpServerStdio::new(companion.server_name, companion.executable)
-                            .args(companion.args),
-                    )
-                })
-                .collect();
+            let mcp_servers =
+                build_acp_mcp_servers(mcp_companion, antigravity_computer_use.as_ref());
             let pre_open_repair = if provider == ProviderKind::Antigravity
                 && let Some(existing_sid) = resume_session_id.clone()
                 && let Some(dir) = crate::antigravity_watch::antigravity_conversations_dir()
@@ -4147,15 +4194,34 @@ fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpS
         .get("content")
         .filter(|value| !value.is_null())
         .or_else(|| update.get("rawOutput").filter(|value| !value.is_null()));
+    let (mcp_server, tool_name) = resolve_acp_mcp_tool_identity(update, arguments, wire_title);
     let item =
         activity::tool_activity(id, kind, title, arguments, output, output, failed, complete)
-            .with_tool_name(
-                arguments
-                    .and_then(|input| input.get("tool_name"))
-                    .and_then(Value::as_str)
-                    .or_else(|| wire_title.filter(|title| title.starts_with("mcp__"))),
-            );
+            .with_tool_name(tool_name)
+            .with_mcp_server(mcp_server);
     let _ = events.send(DriverEvent::RichActivity(item));
+}
+
+fn resolve_acp_mcp_tool_identity<'a>(
+    update: &'a Value,
+    arguments: Option<&'a Value>,
+    wire_title: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let agy_name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| wire_title.and_then(|title| title.strip_prefix("Run ")))
+        .or(wire_title);
+    match agy_name {
+        Some("mcp_waku_js_repl_js") => return (Some("waku_js_repl"), Some("js")),
+        Some("mcp_waku_js_repl_js_reset") => return (Some("waku_js_repl"), Some("js_reset")),
+        _ => {}
+    }
+    let fallback_tool = arguments
+        .and_then(|input| input.get("tool_name"))
+        .and_then(Value::as_str)
+        .or_else(|| wire_title.filter(|title| title.starts_with("mcp__")));
+    (None, fallback_tool)
 }
 
 fn classify(kind: &str) -> ActivityKind {
@@ -6039,5 +6105,71 @@ for raw in sys.stdin:
             max = 1
         );
         assert_ne!(activity_title, "activity.antigravity_model_cache_retrying");
+    }
+
+    #[test]
+    fn build_acp_mcp_servers_appends_waku_js_repl_with_computer_use_env() {
+        let cu = super::super::computer_use::ComputerUseConfig {
+            server_path: std::path::PathBuf::from("/Applications/AgentOS Waku.app/Helper"),
+            repl_path: std::path::PathBuf::from("/Applications/AgentOS Waku.app/waku_js_repl"),
+            skill_path: std::path::PathBuf::from(
+                "/Applications/AgentOS Waku.app/Resources/skills/waku-computer-use/SKILL.md",
+            ),
+            process_directory: std::path::PathBuf::from("/tmp/waku-cu-session"),
+        };
+        let servers = build_acp_mcp_servers(None, Some(&cu));
+        assert_eq!(servers.len(), 1);
+        let McpServer::Stdio(stdio) = &servers[0] else {
+            panic!("expected stdio MCP server");
+        };
+        assert_eq!(stdio.name, "waku_js_repl");
+        assert_eq!(stdio.command, cu.repl_path);
+        let env: HashMap<_, _> = stdio
+            .env
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.value.as_str()))
+            .collect();
+        assert_eq!(
+            env.get("WAKU_COMPUTER_USE_SERVER"),
+            Some(&"/Applications/AgentOS Waku.app/Helper")
+        );
+        assert_eq!(
+            env.get("WAKU_COMPUTER_USE_PROCESS_DIRECTORY"),
+            Some(&"/tmp/waku-cu-session")
+        );
+        assert_eq!(
+            env.get("WAKU_JS_REPL_SKILL_PATH"),
+            Some(&"/Applications/AgentOS Waku.app/Resources/skills/waku-computer-use/SKILL.md")
+        );
+    }
+
+    #[test]
+    fn antigravity_waku_js_repl_tool_call_sets_mcp_server_tool_name_and_input_title() {
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState::default();
+        let frame = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_16231305637187070713",
+            "name": "mcp_waku_js_repl_js",
+            "status": "completed",
+            "kind": "other",
+            "title": "Run mcp_waku_js_repl_js",
+            "rawInput": {
+                "code": "jsRepl.write('ok');",
+                "title": "Emit test image"
+            },
+            "content": [
+                {"type": "content", "content": {"type": "text", "text": "ok"}}
+            ]
+        });
+        tool_activity(&frame, &events, &mut state);
+        let DriverEvent::RichActivity(item) = event_rx.try_recv().unwrap() else {
+            panic!("expected RichActivity event");
+        };
+        assert_eq!(item.title, "Emit test image");
+        assert_eq!(item.mcp_server.as_deref(), Some("waku_js_repl"));
+        assert_eq!(item.tool_name.as_deref(), Some("js"));
+        assert!(item.complete);
+        assert!(!item.failed);
     }
 }

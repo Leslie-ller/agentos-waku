@@ -454,7 +454,7 @@ providers.checked_hours_ago:
 computer_use.allow_apps:
   en: Let Waku use apps
 computer_use.availability:
-  en: Computer Use is available with Codex, OpenCode, Grok, and Pi
+  en: Computer Use is available with Codex, Antigravity, OpenCode, Grok, and Pi
 computer_use.desktop_access:
   en: Desktop access
 computer_use.windows_access_description:
