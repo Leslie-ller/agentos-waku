@@ -23,6 +23,23 @@ use crate::model::ProviderKind;
 pub const AGENT_PROFILES_DIR_ENV: &str = "AGENTOS_AGENT_PROFILES_DIR";
 pub const ANTIGRAVITY_ACP_BIN_ENV: &str = "AGENTOS_ANTIGRAVITY_ACP_BIN";
 pub const ALLOW_AMBIENT_API_KEYS_ENV: &str = "AGENTOS_ALLOW_AMBIENT_API_KEYS";
+pub const KEEP_ALL_ANTIGRAVITY_BUILTIN_SKILLS_ENV: &str =
+    "AGENTOS_ANTIGRAVITY_KEEP_ALL_BUILTIN_SKILLS";
+
+/// Builtin Antigravity skills that are desktop/native-UI-oriented or overlap
+/// with AgentOS's own session management and MCP tools. Keeping them out of
+/// `<GEMINI_HOME>/antigravity-acp/builtin/skills` (while leaving
+/// `builtin/.checksum` untouched) avoids unnecessary system-prompt overhead and
+/// false skill triggers, while preserving `run-workflow`.
+pub const DEFAULT_DISABLED_ANTIGRAVITY_BUILTIN_SKILLS: &[&str] = &[
+    "antigravity_guide",
+    "agy-customizations",
+    "conversations",
+    "swarm_pane",
+    "swarm_monitor",
+];
+
+const ANTIGRAVITY_DISABLED_SKILLS_BACKUP_DIR: &str = "skills-disabled-backup";
 
 /// Ambient shell API keys that belong to the user's personal CLI environment
 /// rather than the isolated AgentOS profile.
@@ -165,6 +182,12 @@ pub fn resolve_isolated_profile_under(
             // macOS/OS Keychain entry even when GEMINI_HOME is relocated.
             extra_env.push(("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()));
             ensure_antigravity_settings(&resolved)?;
+            let disabled = if keep_all_antigravity_builtin_skills() {
+                &[][..]
+            } else {
+                DEFAULT_DISABLED_ANTIGRAVITY_BUILTIN_SKILLS
+            };
+            let _ = reconcile_antigravity_builtin_skills(&resolved, disabled);
         }
         ProviderKind::Codex => {
             ensure_codex_file_auth_store(&resolved)?;
@@ -252,6 +275,124 @@ pub fn ensure_antigravity_settings(gemini_home: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600));
     }
+    Ok(())
+}
+
+fn keep_all_antigravity_builtin_skills() -> bool {
+    std::env::var(KEEP_ALL_ANTIGRAVITY_BUILTIN_SKILLS_ENV)
+        .ok()
+        .is_some_and(|value| value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+}
+
+fn is_safe_skill_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+/// Reconciles `<GEMINI_HOME>/antigravity-acp/builtin/skills` against
+/// `disabled_skills` while leaving `builtin/.checksum` untouched.
+///
+/// - Disabled skills present in `builtin/skills` are moved into
+///   `builtin/skills-disabled-backup` (replacing any stale backup left from an
+///   earlier Antigravity version before an upgrade re-unpacked the folder).
+/// - Backed-up skills no longer in `disabled_skills` are restored to
+///   `builtin/skills` (or removed from backup if already present there).
+/// - If `builtin/skills` has not been unpacked yet, this is a no-op so we
+///   never create `builtin/` ahead of Antigravity's first-run extraction.
+pub fn reconcile_antigravity_builtin_skills(
+    gemini_home: &Path,
+    disabled_skills: &[&str],
+) -> anyhow::Result<()> {
+    let builtin_dir = gemini_home.join("antigravity-acp").join("builtin");
+    let skills_dir = builtin_dir.join("skills");
+    if !is_real_dir(&skills_dir) {
+        return Ok(());
+    }
+    let backup_dir = builtin_dir.join(ANTIGRAVITY_DISABLED_SKILLS_BACKUP_DIR);
+
+    for &name in disabled_skills {
+        if !is_safe_skill_dir_name(name) {
+            continue;
+        }
+        let src = skills_dir.join(name);
+        if !is_real_dir(&src) {
+            continue;
+        }
+        if !backup_dir.exists() {
+            fs::create_dir_all(&backup_dir).with_context(|| {
+                format!(
+                    "could not create Antigravity disabled-skills backup dir at {}",
+                    backup_dir.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let dst = backup_dir.join(name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            let _ = fs::remove_dir_all(&dst);
+        }
+        match fs::rename(&src, &dst) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "could not move disabled Antigravity skill {} to {}",
+                        src.display(),
+                        dst.display()
+                    )
+                });
+            }
+        }
+    }
+
+    if is_real_dir(&backup_dir)
+        && let Ok(entries) = fs::read_dir(&backup_dir)
+    {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_safe_skill_dir_name(name) || disabled_skills.contains(&name) {
+                continue;
+            }
+            let src = entry.path();
+            if !is_real_dir(&src) {
+                continue;
+            }
+            let dst = skills_dir.join(name);
+            if fs::symlink_metadata(&dst).is_ok() {
+                let _ = fs::remove_dir_all(&src);
+            } else {
+                match fs::rename(&src, &dst) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "could not restore Antigravity skill {} to {}",
+                                src.display(),
+                                dst.display()
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -847,5 +988,85 @@ mod tests {
             Some("--dangerously-skip-permissions")
         );
         assert_eq!(yolo.len(), non_yolo.len() + 1);
+    }
+
+    #[test]
+    fn antigravity_builtin_skills_reconcile_prunes_refreshes_on_upgrade_and_restores() {
+        let sandbox = unique_temp_dir("agy-skills");
+        let gemini_home = sandbox.join("antigravity");
+        let builtin = gemini_home.join("antigravity-acp/builtin");
+        let skills = builtin.join("skills");
+        let backup = builtin.join(ANTIGRAVITY_DISABLED_SKILLS_BACKUP_DIR);
+
+        // Before Antigravity unpacks builtin/skills, reconcile is a no-op and
+        // does not create builtin/ prematurely.
+        reconcile_antigravity_builtin_skills(
+            &gemini_home,
+            DEFAULT_DISABLED_ANTIGRAVITY_BUILTIN_SKILLS,
+        )
+        .unwrap();
+        assert!(!builtin.exists());
+
+        // Simulate unpacked builtin directory with checksum and skills.
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(builtin.join(".checksum"), "builtin:v1").unwrap();
+        for name in [
+            "antigravity_guide",
+            "agy-customizations",
+            "conversations",
+            "swarm_pane",
+            "swarm_monitor",
+            "run-workflow",
+        ] {
+            let dir = skills.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("v1-{name}")).unwrap();
+        }
+
+        // 1. Initial reconcile moves the 5 disabled skills to backup, keeping
+        //    run-workflow and .checksum untouched.
+        reconcile_antigravity_builtin_skills(
+            &gemini_home,
+            DEFAULT_DISABLED_ANTIGRAVITY_BUILTIN_SKILLS,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(builtin.join(".checksum")).unwrap(), "builtin:v1");
+        assert!(skills.join("run-workflow/SKILL.md").is_file());
+        for name in DEFAULT_DISABLED_ANTIGRAVITY_BUILTIN_SKILLS {
+            assert!(!skills.join(name).exists(), "{name} should be pruned");
+            assert_eq!(
+                fs::read_to_string(backup.join(name).join("SKILL.md")).unwrap(),
+                format!("v1-{name}")
+            );
+        }
+
+        // 2. Simulate an Antigravity upgrade re-unpacking antigravity_guide v2:
+        //    reconcile refreshes the backup with v2 and prunes skills/ again.
+        fs::create_dir_all(skills.join("antigravity_guide")).unwrap();
+        fs::write(skills.join("antigravity_guide/SKILL.md"), "v2-antigravity_guide").unwrap();
+        reconcile_antigravity_builtin_skills(
+            &gemini_home,
+            DEFAULT_DISABLED_ANTIGRAVITY_BUILTIN_SKILLS,
+        )
+        .unwrap();
+        assert!(!skills.join("antigravity_guide").exists());
+        assert_eq!(
+            fs::read_to_string(backup.join("antigravity_guide/SKILL.md")).unwrap(),
+            "v2-antigravity_guide"
+        );
+
+        // 3. Reconciling with an empty disabled list restores all backed-up skills.
+        reconcile_antigravity_builtin_skills(&gemini_home, &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(skills.join("antigravity_guide/SKILL.md")).unwrap(),
+            "v2-antigravity_guide"
+        );
+        assert_eq!(
+            fs::read_to_string(skills.join("conversations/SKILL.md")).unwrap(),
+            "v1-conversations"
+        );
+        assert!(skills.join("run-workflow/SKILL.md").is_file());
+
+        let _ = fs::remove_dir_all(sandbox);
     }
 }
