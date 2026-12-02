@@ -202,6 +202,31 @@ impl Waku {
             })
     }
 
+    pub(super) fn turn_has_assistant_message_containing(
+        &self,
+        session_id: Uuid,
+        needle: &str,
+    ) -> bool {
+        let needle = needle.trim();
+        if needle.is_empty() {
+            return true;
+        }
+        self.state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .is_some_and(|session| {
+                let Some(turn_id) = session.active_turn_id() else {
+                    return false;
+                };
+                session.messages.iter().any(|message| {
+                    message.role == MessageRole::Assistant
+                        && message.turn_id == Some(turn_id)
+                        && message.content.contains(needle)
+                })
+            })
+    }
+
     /// Whether the running turn was prompted — a provider-started wake has no
     /// user message of its own.
     pub(super) fn active_turn_has_user_message(&self, session_id: Uuid) -> bool {
@@ -662,6 +687,13 @@ impl Waku {
                 runtime.stream_phase = None;
                 runtime.park_announced = false;
                 let needs_fallback = !self.turn_has_assistant_message(session_id);
+                let append_failure_summary = !success
+                    && !needs_fallback
+                    && summary.as_deref().is_some_and(|text| {
+                        let compacted = compact_driver_error(text);
+                        !self.turn_has_assistant_message_containing(session_id, text)
+                            && !self.turn_has_assistant_message_containing(session_id, &compacted)
+                    });
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.status = if success {
                         SessionStatus::Idle
@@ -679,6 +711,10 @@ impl Waku {
                                 }
                             }),
                         );
+                    } else if append_failure_summary
+                        && let Some(summary) = summary
+                    {
+                        session.push_message(MessageRole::Assistant, summary);
                     }
                 }
                 self.finish_active_turn_with_analytics(
@@ -777,12 +813,14 @@ impl Waku {
                     .last_driver_error
                     .take()
                     .unwrap_or_else(|| tr!("session.codex_exited_before_response"));
+                let append_failure = needs_fallback
+                    || !self.turn_has_assistant_message_containing(session_id, &failure_message);
                 let should_finish_turn = if let Some(session) = self.state.session_mut(session_id)
                     && session.status.is_busy()
                 {
                     session.status = SessionStatus::Failed;
                     session.updated_at = unix_time();
-                    if needs_fallback {
+                    if append_failure {
                         session.push_message(MessageRole::Assistant, failure_message);
                     }
                     true

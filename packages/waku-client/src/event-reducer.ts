@@ -495,6 +495,15 @@ function settleTurn(
   const hasAssistant = session.messages.some(
     (message) => message.turn_id === turn.id && message.role === 'assistant',
   )
+  const trimmedFallback = fallback?.trim() ?? ''
+  const alreadyHasFallback =
+    trimmedFallback.length > 0 &&
+    session.messages.some(
+      (message) =>
+        message.turn_id === turn.id &&
+        message.role === 'assistant' &&
+        message.content.includes(trimmedFallback),
+    )
   if (!hasAssistant) {
     session.messages.push({
       id: clock.randomUUID(),
@@ -505,6 +514,15 @@ function settleTurn(
         (status === 'completed'
           ? 'The turn completed without a text response.'
           : 'The turn stopped before a response.'),
+      created_at: clock.nowSeconds(),
+      streaming: false,
+    })
+  } else if (status === 'failed' && trimmedFallback.length > 0 && !alreadyHasFallback) {
+    session.messages.push({
+      id: clock.randomUUID(),
+      turn_id: turn.id,
+      role: 'assistant',
+      content: fallback!,
       created_at: clock.nowSeconds(),
       streaming: false,
     })

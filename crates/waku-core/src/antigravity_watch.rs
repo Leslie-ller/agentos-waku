@@ -39,6 +39,9 @@ const MAX_LOG_TAIL_BYTES: usize = 16 * 1024;
 // `exa.cortex_pb.CortexStepType` wire values used when payload decoding is skipped.
 const STEP_TYPE_USER_INPUT: i32 = 14;
 const STEP_TYPE_PLANNER_RESPONSE: i32 = 15;
+const STEP_TYPE_ERROR: i32 = 17;
+const STEP_TYPE_SYSTEM_MESSAGE: i32 = 101;
+const STEP_TYPE_GENERIC_TOOL: i32 = 132;
 
 // `exa.cortex_pb.CortexStepStatus` wire values (verified against CLI 1.5.7+).
 const STEP_STATUS_PENDING: i32 = 1;
@@ -220,7 +223,9 @@ struct DecodedError {
 #[derive(Clone, Debug, Default)]
 struct DecodedStep {
     idx: i64,
+    step_type: i32,
     status: i32,
+    payload_truncated: bool,
     created_at_secs: Option<i64>,
     has_user_input: bool,
     tool_call: Option<DecodedToolCall>,
@@ -798,26 +803,40 @@ fn try_read_steps_since(db: &Path, min_idx: i64) -> Option<Vec<DecodedStep>> {
     let conn = open_readonly(db)?;
     let mut stmt = conn
         .prepare(
-            "SELECT idx, status, task_details, \
-             CASE WHEN length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
+            "SELECT idx, step_type, status, task_details, \
+             CASE WHEN length(step_payload) <= ?2 THEN step_payload ELSE NULL END, \
+             COALESCE(length(step_payload), 0) > ?2 \
              FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
         )
+        .or_else(|_| {
+            conn.prepare(
+                "SELECT idx, 0, status, task_details, \
+                 CASE WHEN length(step_payload) <= ?2 THEN step_payload ELSE NULL END, \
+                 COALESCE(length(step_payload), 0) > ?2 \
+                 FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
+            )
+        })
         .ok()?;
     let rows = stmt
         .query_map(rusqlite::params![min_idx, MAX_STEP_PAYLOAD_BYTES as i64], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i32>(1).unwrap_or(0),
-                r.get::<_, Option<Vec<u8>>>(2).unwrap_or(None),
+                r.get::<_, i32>(2).unwrap_or(0),
                 r.get::<_, Option<Vec<u8>>>(3).unwrap_or(None),
+                r.get::<_, Option<Vec<u8>>>(4).unwrap_or(None),
+                r.get::<_, i64>(5).unwrap_or(0) != 0,
             ))
         })
         .ok()?;
     let mut steps = Vec::new();
     for row in rows {
-        let (idx, status, td_col, payload) = row.ok()?;
+        let (idx, step_type, status, td_col, payload, payload_truncated) = row.ok()?;
         let payload_bytes = payload.unwrap_or_default();
-        steps.push(decode_step(idx, status, td_col.as_deref(), &payload_bytes));
+        let mut step = decode_step(idx, status, td_col.as_deref(), &payload_bytes);
+        step.step_type = step_type;
+        step.payload_truncated = payload_truncated;
+        steps.push(step);
     }
     Some(steps)
 }
@@ -1135,11 +1154,16 @@ pub struct ForegroundSettlement {
 pub struct ForegroundAttemptInspection {
     /// True when SQLite opened and queried cleanly (or no trajectory DB exists yet).
     pub db_readable: bool,
+    /// True only when the SQLite trajectory file actually exists on disk and was queried cleanly.
+    pub db_exists: bool,
     /// True if a foreground `UserInput` step (tag 19) is persisted after `foreground_start_idx`.
     pub has_user_input_step: bool,
     /// True if any foreground non-detached step recorded tool work, planner response text,
     /// or planner tool calls.
     pub has_tool_or_planner_output: bool,
+    /// True if any foreground non-detached tool or unclassified step is still unfinished or was
+    /// cancelled/interrupted (status not in `DONE`, `CLEARED`, `ERROR`), blocking mid-turn continuation.
+    pub has_unfinished_or_cancelled_tool_step: bool,
     /// True if any detached background task/subagent is currently live.
     pub has_live_detached_work: bool,
     /// Native provider failure recorded in the latest foreground step, if any.
@@ -1470,6 +1494,7 @@ impl AntigravityTrajectoryWatcher {
         if !self.db_path.is_file() {
             return ForegroundAttemptInspection {
                 db_readable: true,
+                db_exists: false,
                 has_live_detached_work: cached_live,
                 ..Default::default()
             };
@@ -1478,6 +1503,7 @@ impl AntigravityTrajectoryWatcher {
         let Some(steps) = try_read_steps_since(&self.db_path, min_idx) else {
             return ForegroundAttemptInspection {
                 db_readable: false,
+                db_exists: true,
                 has_live_detached_work: cached_live,
                 ..Default::default()
             };
@@ -1488,28 +1514,58 @@ impl AntigravityTrajectoryWatcher {
             .any(|(_, counts_detached)| *counts_detached);
         let mut has_user_input_step = false;
         let mut has_tool_or_planner_output = false;
+        let mut has_unfinished_or_cancelled_tool_step = false;
         for step in steps.iter().filter(|s| s.idx > foreground_start_idx) {
             if step.task_details.is_some() || step.subagent.is_some() {
                 continue;
             }
-            if step.has_user_input {
+            if step.has_user_input || step.step_type == STEP_TYPE_USER_INPUT {
                 has_user_input_step = true;
             }
             let planner_has_output = step
                 .planner
                 .as_ref()
                 .is_some_and(|p| !p.response.trim().is_empty() || p.has_tool_calls);
-            let tool_step = step.tool_call.is_some()
+            let is_known_non_tool_type = matches!(
+                step.step_type,
+                STEP_TYPE_USER_INPUT
+                    | STEP_TYPE_PLANNER_RESPONSE
+                    | STEP_TYPE_ERROR
+                    | STEP_TYPE_SYSTEM_MESSAGE
+            );
+            // Identify tool steps from explicit tool metadata or step_type without excluding
+            // steps that also carry step-level error details (e.g. a CANCELED tool step with
+            // a "context canceled" error blob).
+            let has_explicit_tool_identity = step.tool_call.is_some()
                 || !step.generic_args.is_empty()
-                || step.generic_result.is_some();
-            if planner_has_output || tool_step {
+                || step.generic_result.is_some()
+                || step.step_type == STEP_TYPE_GENERIC_TOOL;
+            let is_unclassified_non_planner = !is_known_non_tool_type
+                && !step.has_user_input
+                && step.planner.is_none()
+                && step.system_message.is_none()
+                && step.error.is_none();
+            if planner_has_output || has_explicit_tool_identity {
                 has_tool_or_planner_output = true;
+            }
+            let step_settled = matches!(
+                step.status,
+                STEP_STATUS_DONE | STEP_STATUS_CLEARED | STEP_STATUS_ERROR
+            );
+            if !step_settled
+                && (has_explicit_tool_identity
+                    || (is_unclassified_non_planner
+                        && (step.step_type != 0 || step.payload_truncated)))
+            {
+                has_unfinished_or_cancelled_tool_step = true;
             }
         }
         ForegroundAttemptInspection {
             db_readable: true,
+            db_exists: true,
             has_user_input_step,
             has_tool_or_planner_output,
+            has_unfinished_or_cancelled_tool_step,
             has_live_detached_work,
             native_failure,
         }
@@ -2452,9 +2508,112 @@ mod tests {
         assert!(insp2.db_readable);
         assert!(insp2.has_user_input_step);
         assert!(insp2.has_tool_or_planner_output);
+        assert!(!insp2.has_unfinished_or_cancelled_tool_step);
 
         drop(watcher);
         drop(conn);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inspect_foreground_attempt_distinguishes_settled_vs_unfinished_tool_steps() {
+        let dir = std::env::temp_dir().join(format!(
+            "waku-agy-tool-settle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sess-tool-settle.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, task_details BLOB, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+
+        let (events, _rx) = crate::driver::test_event_channel();
+        let watcher = AntigravityTrajectoryWatcher::start(dir.clone(), "sess-tool-settle", events);
+        watcher.mark_foreground_start();
+
+        // Completed, compacted/cleared, and errored tool steps plus a cancelled planner step
+        // must all be treated as settled (safe for mid-turn continuation).
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, ?1, ?2, X'')",
+            rusqlite::params![STEP_TYPE_GENERIC_TOOL, STEP_STATUS_DONE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, ?1, ?2, X'')",
+            rusqlite::params![STEP_TYPE_GENERIC_TOOL, STEP_STATUS_CLEARED],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, ?1, ?2, X'')",
+            rusqlite::params![STEP_TYPE_GENERIC_TOOL, STEP_STATUS_ERROR],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, ?1, ?2, X'')",
+            rusqlite::params![STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_CANCELED],
+        )
+        .unwrap();
+
+        let insp_settled = watcher.inspect_foreground_attempt();
+        assert!(insp_settled.db_readable);
+        assert!(insp_settled.db_exists);
+        assert!(insp_settled.has_tool_or_planner_output);
+        assert!(
+            !insp_settled.has_unfinished_or_cancelled_tool_step,
+            "completed/cleared/errored tools and cancelled planner must not block continuation"
+        );
+
+        // A cancelled tool step carrying step-level error details (field 31) must STILL block.
+        let mut err_blob = Vec::new();
+        encode_field_str(2, "context canceled", &mut err_blob);
+        let mut cancelled_with_err = Vec::new();
+        encode_field_varint(4, STEP_STATUS_CANCELED as u64, &mut cancelled_with_err);
+        encode_field_bytes(31, &err_blob, &mut cancelled_with_err);
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, ?1, ?2, ?3)",
+            rusqlite::params![STEP_TYPE_GENERIC_TOOL, STEP_STATUS_CANCELED, cancelled_with_err],
+        )
+        .unwrap();
+        let insp_cancelled = watcher.inspect_foreground_attempt();
+        assert!(insp_cancelled.has_unfinished_or_cancelled_tool_step);
+
+        // An unrecognized non-132 foreground step with empty payload and CANCELED status must also block.
+        conn.execute(
+            "UPDATE steps SET step_type = 42, status = ?1, step_payload = X'' WHERE idx = 5",
+            rusqlite::params![STEP_STATUS_CANCELED],
+        )
+        .unwrap();
+        let insp_unknown_tool = watcher.inspect_foreground_attempt();
+        assert!(insp_unknown_tool.has_unfinished_or_cancelled_tool_step);
+
+        // Replacing step 5 with a running tool step must also block continuation.
+        conn.execute(
+            "UPDATE steps SET step_type = ?1, status = ?2 WHERE idx = 5",
+            rusqlite::params![STEP_TYPE_GENERIC_TOOL, STEP_STATUS_RUNNING],
+        )
+        .unwrap();
+        let insp_running = watcher.inspect_foreground_attempt();
+        assert!(insp_running.has_unfinished_or_cancelled_tool_step);
+
+        drop(watcher);
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+
+        // Missing DB file must report db_readable=true, db_exists=false.
+        let missing_dir = std::env::temp_dir().join(format!(
+            "waku-agy-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&missing_dir).unwrap();
+        let (events2, _rx2) = crate::driver::test_event_channel();
+        let watcher2 = AntigravityTrajectoryWatcher::start(missing_dir.clone(), "no-db-yet", events2);
+        let insp_missing = watcher2.inspect_foreground_attempt();
+        assert!(insp_missing.db_readable);
+        assert!(!insp_missing.db_exists);
+        drop(watcher2);
+        let _ = fs::remove_dir_all(missing_dir);
     }
 }

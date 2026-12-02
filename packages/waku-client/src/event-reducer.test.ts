@@ -115,6 +115,30 @@ describe('promptSubmitted', () => {
   })
 })
 
+describe('failed turn summary preservation', () => {
+  test('appends failure summary even after intermediate assistant text, without duplicating', () => {
+    const summary =
+      'Antigravity response stream stalled (no update for 180s). Turn cancelled — retry or send a follow-up.'
+    const started = apply(runningSession(), 'turnStarted', null)
+    const partial = apply(started, 'textDelta', 'Checking disc stats before upgrading.')
+    const failed = apply(partial, 'turnFinished', { success: false, summary })
+
+    expect(failed.status).toBe('failed')
+    expect(failed.messages.filter((m) => m.role === 'assistant').map((m) => m.content)).toEqual([
+      'Checking disc stats before upgrading.',
+      summary,
+    ])
+
+    // Already present error text is not duplicated.
+    const started2 = apply(runningSession(), 'turnStarted', null)
+    const echoed = apply(started2, 'textDelta', summary)
+    const failed2 = apply(echoed, 'turnFinished', { success: false, summary })
+    expect(failed2.messages.filter((m) => m.role === 'assistant').map((m) => m.content)).toEqual([
+      summary,
+    ])
+  })
+})
+
 describe('antigravity autonomous wakeups', () => {
   test('opens a new turn when antigravity wakes up out of turn from idle', () => {
     const session: AgentSession = {

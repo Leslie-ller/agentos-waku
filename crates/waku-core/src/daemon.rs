@@ -2616,6 +2616,21 @@ fn scribe_turn_has_assistant_message(session: &AgentSession) -> bool {
     })
 }
 
+fn scribe_turn_has_assistant_message_containing(session: &AgentSession, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return true;
+    }
+    let Some(turn_id) = session.active_turn_id() else {
+        return false;
+    };
+    session.messages.iter().any(|message| {
+        message.role == crate::model::MessageRole::Assistant
+            && message.turn_id == Some(turn_id)
+            && message.content.contains(needle)
+    })
+}
+
 /// Mirror Desktop's `handle_driver_event` session-state reducer on the daemon
 /// so headless turns started or continued without an attached UI persist the
 /// exact same transcript structure, cursors, and status transitions.
@@ -2849,6 +2864,11 @@ fn apply_scribe_driver_event(
                             }
                         }),
                     );
+                } else if !*success
+                    && let Some(summary_text) = summary.as_deref()
+                    && !scribe_turn_has_assistant_message_containing(session, summary_text)
+                {
+                    session.push_message(MessageRole::Assistant, summary_text.to_owned());
                 }
                 session.finish_active_turn(if *success {
                     TurnStatus::Completed
@@ -2876,13 +2896,13 @@ fn apply_scribe_driver_event(
             *stream_phase = None;
             if session.status.is_busy() {
                 let needs_fallback = !scribe_turn_has_assistant_message(session);
+                let exit_message = "Provider process exited before completing the response.";
+                let append_exit = needs_fallback
+                    || !scribe_turn_has_assistant_message_containing(session, exit_message);
                 session.status = SessionStatus::Failed;
                 session.updated_at = scribe_unix_time();
-                if needs_fallback {
-                    session.push_message(
-                        MessageRole::Assistant,
-                        "Provider process exited before completing the response.",
-                    );
+                if append_exit {
+                    session.push_message(MessageRole::Assistant, exit_message);
                 }
                 session.finish_active_turn(TurnStatus::Failed);
                 catalog_changed = true;
@@ -4288,5 +4308,80 @@ for raw in sys.stdin:
             .unwrap();
         wait_for_exit(leader_2);
         wait_for_exit(child_2);
+    }
+
+    #[test]
+    fn scribe_preserves_failure_summary_after_intermediate_assistant_message() {
+        use crate::model::MessageRole;
+
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Antigravity);
+        session.begin_turn("continue working");
+        session.status = SessionStatus::Working;
+        session.push_message(MessageRole::Assistant, "Checking disc stats before upgrading.");
+
+        let mut phase = None;
+        let stall_summary =
+            "Antigravity response stream stalled (no update for 180s). Turn cancelled — retry or send a follow-up.";
+        apply_scribe_driver_event(
+            &mut session,
+            &DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(stall_summary.into()),
+            },
+            &mut phase,
+        );
+
+        assert_eq!(session.status, SessionStatus::Failed);
+        let assistant_texts: Vec<&str> = session
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec!["Checking disc stats before upgrading.", stall_summary]
+        );
+
+        // If the turn already surfaced the exact error text, do not duplicate it.
+        session.begin_turn("try again");
+        session.status = SessionStatus::Working;
+        session.push_message(MessageRole::Assistant, stall_summary);
+        apply_scribe_driver_event(
+            &mut session,
+            &DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(stall_summary.into()),
+            },
+            &mut phase,
+        );
+        let second_turn_id = session.turns.last().unwrap().id;
+        let second_turn_assistant_count = session
+            .messages
+            .iter()
+            .filter(|m| m.turn_id == Some(second_turn_id) && m.role == MessageRole::Assistant)
+            .count();
+        assert_eq!(second_turn_assistant_count, 1);
+
+        // Successful turns with prior assistant text must never append a fallback summary.
+        session.begin_turn("wrap up");
+        session.status = SessionStatus::Working;
+        session.push_message(MessageRole::Assistant, "All done.");
+        apply_scribe_driver_event(
+            &mut session,
+            &DriverEvent::TurnFinished {
+                success: true,
+                summary: Some("Turn completed.".into()),
+            },
+            &mut phase,
+        );
+        let third_turn_id = session.turns.last().unwrap().id;
+        let third_turn_assistant_texts: Vec<&str> = session
+            .messages
+            .iter()
+            .filter(|m| m.turn_id == Some(third_turn_id) && m.role == MessageRole::Assistant)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(third_turn_assistant_texts, vec!["All done."]);
     }
 }

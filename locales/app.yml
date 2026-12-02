@@ -836,6 +836,8 @@ activity.provider_retrying:
   en: Retrying the request
 activity.antigravity_stall_retrying:
   en: "Antigravity stream stalled (%{seconds}s) — retrying (%{attempt}/%{max})…"
+activity.antigravity_stall_continuing:
+  en: "Antigravity stream stalled mid-turn (%{seconds}s) — auto-continuing (%{attempt}/%{max})…"
 activity.antigravity_model_cache_retrying:
   en: "Antigravity model cache stale — reconnecting and retrying (%{attempt}/%{max})…"
 activity.provider_service_waiting:

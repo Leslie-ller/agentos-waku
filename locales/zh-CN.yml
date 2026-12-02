@@ -409,6 +409,7 @@ activity.compacted_context: 已压缩上下文
 activity.compaction_failed: 上下文压缩失败
 activity.provider_retrying: 正在重试请求
 activity.antigravity_stall_retrying: "Antigravity 响应流卡死（%{seconds} 秒无输出），正在自动重试（%{attempt}/%{max}）…"
+activity.antigravity_stall_continuing: "Antigravity 响应流中途卡死（%{seconds} 秒无更新），正在自动续跑（%{attempt}/%{max}）…"
 activity.antigravity_model_cache_retrying: "Antigravity 模型缓存异常，正在重启进程并自动重试（%{attempt}/%{max}）…"
 activity.provider_service_waiting: "正在等待 %{provider} 服务"
 activity.provider_service_reconnected: "已重新连接 %{provider} 服务"
