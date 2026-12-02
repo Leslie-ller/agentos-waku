@@ -2028,21 +2028,81 @@ impl Waku {
                 div().w_full().child(row),
                 SharedString::from(format!("session-menu-{session_id}")),
                 &menu,
-                move |_| {
+                move |cx| {
+                    let Some(entity) = waku.upgrade() else {
+                        return Vec::new();
+                    };
+                    let (can_reference, native_id) = {
+                        let app = entity.read(cx);
+                        let can_reference = app.can_reference_session_in_composer(session_id);
+                        let native_id = app
+                            .state
+                            .sessions
+                            .iter()
+                            .find(|session| session.id == session_id)
+                            .and_then(|session| session.provider_native_id())
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned);
+                        (can_reference, native_id)
+                    };
+                    let reference_waku = waku.clone();
+                    let copy_link_waku = waku.clone();
+                    let copy_id_waku = waku.clone();
                     let rename_waku = waku.clone();
                     let remove_waku = waku.clone();
-                    vec![
+                    let mut items = vec![
+                        MenuItem::new(tr!("sidebar.reference_in_composer"), move |window, cx| {
+                            let _ = reference_waku.update(cx, |waku, cx| {
+                                waku.reference_session_in_composer(session_id, window, cx);
+                            });
+                        })
+                        .icon("icons/paperclip.svg")
+                        .disabled(!can_reference),
+                        MenuItem::new(tr!("sidebar.copy_session_link"), move |_, cx| {
+                            let _ = copy_link_waku.update(cx, |waku, cx| {
+                                waku.copy_session_link(session_id, cx);
+                            });
+                        })
+                        .icon("icons/copy.svg"),
+                        MenuItem::Separator,
+                        copy_identifier_menu_item(
+                            tr!("command_palette.copy_task_id"),
+                            session_id.to_string(),
+                            move |_, cx| {
+                                let _ = copy_id_waku.update(cx, |waku, cx| {
+                                    waku.copy_session_id(session_id, cx);
+                                });
+                            },
+                        ),
+                    ];
+                    if let Some(native_id) = native_id {
+                        let copy_native_waku = waku.clone();
+                        items.push(copy_identifier_menu_item(
+                            tr!("command_palette.copy_agent_cli_thread_id"),
+                            native_id,
+                            move |_, cx| {
+                                let _ = copy_native_waku.update(cx, |waku, cx| {
+                                    waku.copy_session_native_id(session_id, cx);
+                                });
+                            },
+                        ));
+                    }
+                    items.extend([
+                        MenuItem::Separator,
                         MenuItem::new(tr!("common.rename"), move |window, cx| {
                             let _ = rename_waku.update(cx, |waku, cx| {
                                 waku.begin_session_rename(session_id, window, cx);
                             });
-                        }),
-                        MenuItem::Separator,
+                        })
+                        .icon("icons/pencil.svg"),
                         MenuItem::new(tr!("common.remove"), move |_, cx| {
                             let _ = remove_waku
                                 .update(cx, |waku, cx| waku.remove_session(session_id, cx));
-                        }),
-                    ]
+                        })
+                        .icon("icons/trash.svg"),
+                    ]);
+                    items
                 },
             )
         };
@@ -2361,6 +2421,163 @@ impl Waku {
                     }),
             )
     }
+
+    pub(super) fn can_reference_session_in_composer(&self, session_id: Uuid) -> bool {
+        let target_started = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .is_some_and(AgentSession::has_started);
+        can_reference_session_in_composer_state(
+            self.selected_project().is_some(),
+            self.state.selected_session,
+            session_id,
+            target_started,
+        )
+    }
+
+    pub(super) fn reference_session_in_composer(
+        &mut self,
+        session_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_reference_session_in_composer(session_id) {
+            return;
+        }
+        let Some(title) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(localized_session_title)
+        else {
+            return;
+        };
+        let link = super::autocomplete::session_reference_markdown(&title, session_id);
+        self.settings_page = None;
+        let (cursor, insertion) = {
+            let input = self.composer.read(cx);
+            let cursor = input.cursor(cx);
+            let insertion =
+                super::autocomplete::composer_reference_insertion(input.content(cx), cursor, &link);
+            (cursor, insertion)
+        };
+        self.composer.update(cx, |input, cx| {
+            input.replace_range(cursor..cursor, &insertion, cx);
+        });
+        self.dismiss_autocomplete(cx);
+        let focus_handle = self.composer_focus(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(super) fn copy_session_link(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let Some(title) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(localized_session_title)
+        else {
+            return;
+        };
+        let link = super::autocomplete::session_reference_markdown(&title, session_id);
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        self.show_success_toast(tr!("sidebar.session_link_copied"));
+        cx.notify();
+    }
+
+    pub(super) fn copy_session_id(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        if !self
+            .state
+            .sessions
+            .iter()
+            .any(|session| session.id == session_id)
+        {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(session_id.to_string()));
+        self.show_success_toast(tr!("command_palette.task_id_copied"));
+        cx.notify();
+    }
+
+    pub(super) fn copy_session_native_id(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let Some(native_id) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .and_then(|session| session.provider_native_id())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(native_id));
+        self.show_success_toast(tr!("command_palette.agent_cli_thread_id_copied"));
+        cx.notify();
+    }
+}
+
+fn can_reference_session_in_composer_state(
+    has_composer: bool,
+    selected_session: Option<Uuid>,
+    target_session: Uuid,
+    target_started: bool,
+) -> bool {
+    has_composer && target_started && selected_session != Some(target_session)
+}
+
+fn copy_identifier_menu_item(
+    label: String,
+    id_value: String,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> MenuItem {
+    MenuItem::custom(move |_, cx| {
+        let theme = Theme::current(cx);
+        div()
+            .flex_1()
+            .min_w_0()
+            .py(px(3.0))
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().pt(px(2.0)).flex_none().child(icon(
+                "icons/copy.svg",
+                12.0,
+                theme.text_secondary,
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(label.clone())),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(crate::md::render::MONO_FAMILY)
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .text_color(theme.text_tertiary)
+                            .child(SharedString::from(id_value.clone())),
+                    ),
+            )
+            .into_any_element()
+    })
+    .on_click(on_click)
 }
 
 fn localized_session_title(session: &AgentSession) -> String {
@@ -2655,5 +2872,39 @@ mod tests {
             - offset.offset_in_item;
         assert_eq!(visible_height, px(400.0));
         assert_eq!(sidebar_session_row_index(&rows, Uuid::from_u128(41)), None);
+    }
+
+    #[test]
+    fn reference_in_composer_requires_mounted_composer_and_other_started_session() {
+        let current = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+
+        assert!(can_reference_session_in_composer_state(
+            true,
+            Some(current),
+            other,
+            true
+        ));
+        assert!(can_reference_session_in_composer_state(
+            true, None, other, true
+        ));
+        assert!(!can_reference_session_in_composer_state(
+            true,
+            Some(current),
+            current,
+            true
+        ));
+        assert!(!can_reference_session_in_composer_state(
+            false,
+            Some(current),
+            other,
+            true
+        ));
+        assert!(!can_reference_session_in_composer_state(
+            true,
+            Some(current),
+            other,
+            false
+        ));
     }
 }

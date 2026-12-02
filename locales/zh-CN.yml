@@ -274,6 +274,10 @@ sidebar.status_working: 正在工作
 sidebar.status_waiting: 正在等待
 sidebar.status_background: 等待后台任务
 sidebar.status_failed: 失败
+sidebar.reference_in_composer: 引用到输入框
+sidebar.copy_session_link: 复制会话链接
+sidebar.session_link_copied: 已复制会话链接
+errors.copy_failed: 无法复制到剪贴板
 project.new_project: 新建项目…
 project.no_project: 不使用项目
 project.no_project_name: 无项目

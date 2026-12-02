@@ -78,6 +78,7 @@ import { agentPresetDescription, agentPresetLabel } from '@/lib/agent-preset-pre
 import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
 import type { PendingUserInput } from '@/lib/event-reducer'
 import { useRuntime } from '@/lib/runtime-context'
+import { formatSessionReferenceMarkdown, insertSessionReference } from '@/lib/session-reference'
 import { sessionHasStarted } from '@/lib/sidebar-presentation'
 import { cn } from '@/lib/utils'
 
@@ -146,11 +147,7 @@ function replaceWebComposerTrigger(
   if (row.kind !== 'session') {
     return replaceComposerTrigger(text, trigger, row)
   }
-  const safeTitle = row.title
-    .replaceAll('[', '(')
-    .replaceAll(']', ')')
-    .replaceAll('\n', ' ')
-  const insertion = `[${safeTitle}](agentos://session/${row.session.id}) `
+  const insertion = `${formatSessionReferenceMarkdown(row.title, row.session.id)} `
   return {
     text: `${text.slice(0, trigger.start)}${insertion}${text.slice(trigger.end)}`,
     cursor: trigger.start + insertion.length,
@@ -201,6 +198,7 @@ export function Composer({
   usagePanelSignal,
   prefillSignal,
   prefillText,
+  prefillMode = 'replace',
   initialComposerDraft,
   onComposerDraftChange,
   onComposerDraftSubmitted,
@@ -224,6 +222,7 @@ export function Composer({
   usagePanelSignal?: number
   prefillSignal?: number
   prefillText?: string
+  prefillMode?: 'replace' | 'insert'
   initialComposerDraft?: ComposerDraft
   onComposerDraftChange?: (draft: ComposerDraft) => void
   onComposerDraftSubmitted?: () => void
@@ -413,14 +412,26 @@ export function Composer({
     if (focusSignal) onFocusSignalHandled?.()
   }, [focusSignal, onFocusSignalHandled])
 
+  const latestPromptRef = useRef(prompt)
+  const latestCursorRef = useRef(cursor)
+  latestPromptRef.current = prompt
+  latestCursorRef.current = cursor
+
   useEffect(() => {
     if (!prefillSignal) return
-    const nextPrompt = prefillText ?? ''
-    pendingCursor.current = nextPrompt.length
-    setPrompt(nextPrompt)
+    const nextText = prefillText ?? ''
+    if (prefillMode === 'insert') {
+      const insertionPoint = composerInput.current?.selectionEnd ?? latestCursorRef.current
+      const inserted = insertSessionReference(latestPromptRef.current, insertionPoint, nextText)
+      pendingCursor.current = inserted.cursor
+      setPrompt(inserted.text)
+    } else {
+      pendingCursor.current = nextText.length
+      setPrompt(nextText)
+    }
     composerInput.current?.focus()
     onPrefillSignalHandled?.()
-  }, [onPrefillSignalHandled, prefillSignal, prefillText])
+  }, [onPrefillSignalHandled, prefillMode, prefillSignal, prefillText])
 
   useEffect(() => {
     setFilePickerOpen(false)

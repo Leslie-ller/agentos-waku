@@ -560,6 +560,14 @@ sidebar.status_background:
   en: Waiting for background tasks
 sidebar.status_failed:
   en: Failed
+sidebar.reference_in_composer:
+  en: Reference in composer
+sidebar.copy_session_link:
+  en: Copy session link
+sidebar.session_link_copied:
+  en: Session link copied
+errors.copy_failed:
+  en: Could not copy to clipboard
 
 project.new_project:
   en: New project…

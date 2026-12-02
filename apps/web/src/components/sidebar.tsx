@@ -2,6 +2,7 @@ import type { AgentSession } from '@waku/client'
 import { ContextMenu } from '@base-ui/react/context-menu'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Virtuoso } from 'react-virtuoso'
+import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { PanelResizeHandle } from '@/components/panel-resize-handle'
@@ -9,6 +10,11 @@ import { WakuIcon } from '@/components/waku-icon'
 import { displayTitle, type TaskState } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
+import {
+  copyTextToClipboard,
+  formatSessionReferenceMarkdown,
+  providerNativeSessionId,
+} from '@/lib/session-reference'
 import {
   groupSessions,
   nextSidebarUpdateDelay,
@@ -31,6 +37,8 @@ interface SidebarProps {
   onNewTask: () => void
   onAddProject: () => void
   onSelectSession: (sessionId: string) => void
+  canReferenceSession?: (session: AgentSession) => boolean
+  onReferenceSession?: (session: AgentSession) => void
   onRenameSession: (sessionId: string, title: string) => Promise<void>
   onRemoveSession: (sessionId: string) => Promise<void>
   onSearch: () => void
@@ -59,6 +67,8 @@ export function Sidebar({
   onNewTask,
   onAddProject,
   onSelectSession,
+  canReferenceSession,
+  onReferenceSession,
   onRenameSession,
   onRemoveSession,
   onSearch,
@@ -209,10 +219,15 @@ export function Sidebar({
               return (
                 <div className="px-2.5 pb-px">
                   <SessionRow
+                    canReference={Boolean(canReferenceSession?.(row.item.session))}
                     item={row.item}
                     nowSeconds={nowSeconds}
                     selected={selectedSessionId === row.item.session.id}
                     t={t}
+                    onReference={(session) => {
+                      onReferenceSession?.(session)
+                      onMobileOpenChange(false)
+                    }}
                     onRemove={onRemoveSession}
                     onRename={onRenameSession}
                     onSelect={(sessionId) => {
@@ -280,7 +295,9 @@ function SessionRow({
   item,
   nowSeconds,
   selected,
+  canReference,
   onSelect,
+  onReference,
   onRename,
   onRemove,
   t,
@@ -288,7 +305,9 @@ function SessionRow({
   item: SessionItem
   nowSeconds: number
   selected: boolean
+  canReference: boolean
   onSelect: (sessionId: string) => void
+  onReference: (session: AgentSession) => void
   onRename: (sessionId: string, title: string) => Promise<void>
   onRemove: (sessionId: string) => Promise<void>
   t: Translator
@@ -300,6 +319,14 @@ function SessionRow({
   const rowButton = useRef<HTMLButtonElement>(null)
   const restoreMenuFocus = useRef(false)
   const currentTitle = displayTitle(item.session)
+  const nativeId = providerNativeSessionId(item.session)
+
+  function handleCopy(value: string, successMessage: string) {
+    void copyTextToClipboard(value).then((copied) => {
+      if (copied) toast.success(successMessage)
+      else toast.error(t('errors.copy_failed'))
+    })
+  }
 
   async function commitRename() {
     if (skipRenameCommit.current) {
@@ -401,6 +428,64 @@ function SessionRow({
           >
             <ContextMenu.Item
               className="waku-menu-item"
+              disabled={!canReference}
+              onClick={() => {
+                if (!canReference) return
+                restoreMenuFocus.current = false
+                setMenuOpen(false)
+                onReference(item.session)
+              }}
+            >
+              <WakuIcon className="size-3" name="paperclip" /> {t('sidebar.reference_in_composer')}
+            </ContextMenu.Item>
+            <ContextMenu.Item
+              className="waku-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                handleCopy(
+                  formatSessionReferenceMarkdown(currentTitle, item.session.id),
+                  t('sidebar.session_link_copied'),
+                )
+              }}
+            >
+              <WakuIcon className="size-3" name="copy" /> {t('sidebar.copy_session_link')}
+            </ContextMenu.Item>
+            <ContextMenu.Separator className="waku-menu-separator" />
+            <ContextMenu.Item
+              className="waku-menu-item items-start py-1"
+              onClick={() => {
+                setMenuOpen(false)
+                handleCopy(item.session.id, t('command_palette.task_id_copied'))
+              }}
+            >
+              <WakuIcon className="mt-0.5 size-3" name="copy" />
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate">{t('command_palette.copy_task_id')}</span>
+                <span className="break-all font-mono text-[10.5px] leading-[13px] text-[var(--text-tertiary)]">
+                  {item.session.id}
+                </span>
+              </span>
+            </ContextMenu.Item>
+            {nativeId && (
+              <ContextMenu.Item
+                className="waku-menu-item items-start py-1"
+                onClick={() => {
+                  setMenuOpen(false)
+                  handleCopy(nativeId, t('command_palette.agent_cli_thread_id_copied'))
+                }}
+              >
+                <WakuIcon className="mt-0.5 size-3" name="copy" />
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="truncate">{t('command_palette.copy_agent_cli_thread_id')}</span>
+                  <span className="break-all font-mono text-[10.5px] leading-[13px] text-[var(--text-tertiary)]">
+                    {nativeId}
+                  </span>
+                </span>
+              </ContextMenu.Item>
+            )}
+            <ContextMenu.Separator className="waku-menu-separator" />
+            <ContextMenu.Item
+              className="waku-menu-item"
               onClick={() => {
                 restoreMenuFocus.current = false
                 setMenuOpen(false)
@@ -411,7 +496,6 @@ function SessionRow({
             >
               <WakuIcon className="size-3" name="pencil" /> {t('common.rename')}
             </ContextMenu.Item>
-            <ContextMenu.Separator className="waku-menu-separator" />
             <ContextMenu.Item
               className="waku-menu-item text-destructive data-[highlighted]:bg-[var(--danger-soft)]"
               onClick={() => {

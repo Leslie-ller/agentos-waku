@@ -85,6 +85,8 @@ import {
   type BackgroundWorkKey,
   type BackgroundWorkStatus,
 } from '@/lib/runtime-context'
+import { formatSessionReferenceMarkdown } from '@/lib/session-reference'
+import { sessionHasStarted } from '@/lib/sidebar-presentation'
 
 interface RetainedPanelSession {
   session: AgentSession
@@ -127,8 +129,9 @@ export function WakuApp() {
   const [modelPickerSignal, setModelPickerSignal] = useState(0)
   const [usagePanelSignal, setUsagePanelSignal] = useState(0)
   const [composerPrefill, setComposerPrefill] = useState<{
-    sessionId: string
+    draftKey: string
     text: string
+    mode: 'replace' | 'insert'
     signal: number
   } | null>(null)
   const [requestedPanel, setRequestedPanel] = useState<PanelSurface>('files')
@@ -997,14 +1000,40 @@ export function WakuApp() {
     />
   )
 
+  const activeComposerDraftKey = newTaskMode
+    ? activeSession && activeProject
+      ? composerDraftId({ type: 'newSession', projectId: activeProject.id })
+      : null
+    : current && currentProject && selectedReady
+      ? composerDraftId({ type: 'session', sessionId: current.id })
+      : null
+
+  function canReferenceSession(target: AgentSession): boolean {
+    if (!activeComposerDraftKey || !sessionHasStarted(target)) return false
+    return newTaskMode || current?.id !== target.id
+  }
+
+  function referenceSessionInComposer(target: AgentSession) {
+    if (!activeComposerDraftKey || !canReferenceSession(target)) return
+    const text = formatSessionReferenceMarkdown(displayTitle(target), target.id)
+    setComposerPrefill((previous) => ({
+      draftKey: activeComposerDraftKey,
+      text,
+      mode: 'insert',
+      signal: (previous?.signal ?? 0) + 1,
+    }))
+  }
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background">
       {sidebarVisible && (
         <Sidebar
+          canReferenceSession={canReferenceSession}
           mobileOpen={mobileSidebar}
           onAddProject={openProjectPicker}
           onMobileOpenChange={setMobileSidebar}
           onNewTask={() => startNewTask()}
+          onReferenceSession={referenceSessionInComposer}
           onRemoveSession={removeSessionById}
           onRenameSession={renameSession}
           onSearch={() => openCommandPalette('commands')}
@@ -1057,9 +1086,28 @@ export function WakuApp() {
                   projectId: activeProject.id,
                 })}
                 modelPickerSignal={modelPickerSignal}
+                prefillMode={
+                  composerPrefill?.draftKey === composerDraftId({ type: 'newSession', projectId: activeProject.id })
+                    ? composerPrefill.mode
+                    : undefined
+                }
+                prefillSignal={
+                  composerPrefill?.draftKey === composerDraftId({ type: 'newSession', projectId: activeProject.id })
+                    ? composerPrefill.signal
+                    : 0
+                }
+                prefillText={
+                  composerPrefill?.draftKey === composerDraftId({ type: 'newSession', projectId: activeProject.id })
+                    ? composerPrefill.text
+                    : undefined
+                }
                 onAddProject={openProjectPicker}
                 onFocusSignalHandled={() => setFocusComposerSignal(0)}
                 onModelPickerSignalHandled={() => setModelPickerSignal(0)}
+                onPrefillSignalHandled={() => {
+                  const targetKey = composerDraftId({ type: 'newSession', projectId: activeProject.id })
+                  setComposerPrefill((value) => (value?.draftKey === targetKey ? null : value))
+                }}
                 onProjectless={() => void createProjectlessTask()}
                 onResume={() => openCommandPalette('resume')}
                 onUsagePanelSignalHandled={() => setUsagePanelSignal(0)}
@@ -1113,8 +1161,9 @@ export function WakuApp() {
               rewindTurnCounts={sessionTurnRefs.data ?? []}
               session={current}
               onCopyToComposer={(text) => setComposerPrefill((previous) => ({
-                sessionId: current.id,
+                draftKey: composerDraftId({ type: 'session', sessionId: current.id }),
                 text,
+                mode: 'replace',
                 signal: (previous?.signal ?? 0) + 1,
               }))}
               onOpenBackgroundWork={openBackgroundWork}
@@ -1134,13 +1183,28 @@ export function WakuApp() {
                   })}
                   key={composerDraftId({ type: 'session', sessionId: current.id })}
                   modelPickerSignal={modelPickerSignal}
-                  prefillSignal={composerPrefill?.sessionId === current.id ? composerPrefill.signal : 0}
-                  prefillText={composerPrefill?.sessionId === current.id ? composerPrefill.text : undefined}
+                  prefillMode={
+                    composerPrefill?.draftKey === composerDraftId({ type: 'session', sessionId: current.id })
+                      ? composerPrefill.mode
+                      : undefined
+                  }
+                  prefillSignal={
+                    composerPrefill?.draftKey === composerDraftId({ type: 'session', sessionId: current.id })
+                      ? composerPrefill.signal
+                      : 0
+                  }
+                  prefillText={
+                    composerPrefill?.draftKey === composerDraftId({ type: 'session', sessionId: current.id })
+                      ? composerPrefill.text
+                      : undefined
+                  }
                   onAddProject={openProjectPicker}
                   onFocusSignalHandled={() => setFocusComposerSignal(0)}
                   onModelPickerSignalHandled={() => setModelPickerSignal(0)}
-                  onPrefillSignalHandled={() => setComposerPrefill((value) =>
-                    value?.sessionId === current.id ? null : value)}
+                  onPrefillSignalHandled={() => {
+                    const targetKey = composerDraftId({ type: 'session', sessionId: current.id })
+                    setComposerPrefill((value) => (value?.draftKey === targetKey ? null : value))
+                  }}
                   onProjectless={() => void createProjectlessTask()}
                   onResume={() => openCommandPalette('resume')}
                   onUsagePanelSignalHandled={() => setUsagePanelSignal(0)}

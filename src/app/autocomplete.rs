@@ -536,12 +536,10 @@ impl Waku {
             }
             AutocompleteRow::File(scored) => format!("@{} ", scored.item.path),
             AutocompleteRow::Session(mention) => {
-                let safe_title = mention
-                    .title
-                    .replace('[', "(")
-                    .replace(']', ")")
-                    .replace('\n', " ");
-                format!("[{safe_title}](agentos://session/{}) ", mention.session_id)
+                format!(
+                    "{} ",
+                    session_reference_markdown(&mention.title, mention.session_id)
+                )
             }
         };
         if matches!(row, AutocompleteRow::Command(_)) {
@@ -851,6 +849,51 @@ impl Waku {
     }
 }
 
+pub(super) fn session_reference_markdown(title: &str, session_id: Uuid) -> String {
+    let cleaned = title
+        .replace('[', "(")
+        .replace(']', ")")
+        .replace(['\r', '\n'], " ");
+    let safe_title = cleaned.trim();
+    let label = if safe_title.is_empty() {
+        "Session"
+    } else {
+        safe_title
+    };
+    format!("[{label}](agentos://session/{session_id})")
+}
+
+pub(super) fn composer_reference_insertion(
+    content: &str,
+    cursor: usize,
+    reference: &str,
+) -> String {
+    let cursor = cursor.min(content.len());
+    let needs_leading_space = cursor > 0
+        && content.is_char_boundary(cursor)
+        && !content[..cursor]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace);
+    let needs_trailing_space = cursor == content.len()
+        || (content.is_char_boundary(cursor)
+            && !content[cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace));
+    let mut out = String::with_capacity(
+        reference.len() + usize::from(needs_leading_space) + usize::from(needs_trailing_space),
+    );
+    if needs_leading_space {
+        out.push(' ');
+    }
+    out.push_str(reference);
+    if needs_trailing_space {
+        out.push(' ');
+    }
+    out
+}
+
 fn strip_session_mention_prefix(query: &str) -> (bool, &str) {
     for prefix in ["session:", "Session:", "SESSION:", "s:", "S:", "会话:", "会话："] {
         if let Some(rest) = query.strip_prefix(prefix) {
@@ -938,5 +981,50 @@ mod tests {
                  discovery belongs in refresh_composer_sources"
             );
         }
+    }
+
+    #[test]
+    fn session_reference_markdown_escapes_brackets_and_newlines() {
+        let id = super::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        assert_eq!(
+            super::session_reference_markdown("  [Fix] bug\r\nnow  ", id),
+            "[(Fix) bug  now](agentos://session/123e4567-e89b-12d3-a456-426614174000)"
+        );
+        assert_eq!(
+            super::session_reference_markdown("   ", id),
+            "[Session](agentos://session/123e4567-e89b-12d3-a456-426614174000)"
+        );
+    }
+
+    #[test]
+    fn composer_reference_insertion_pads_spaces_around_unicode_and_edges() {
+        let link = "[Task](agentos://session/123e4567-e89b-12d3-a456-426614174000)";
+        assert_eq!(
+            super::composer_reference_insertion("", 0, link),
+            format!("{link} ")
+        );
+        let chinese = "看看";
+        assert_eq!(
+            super::composer_reference_insertion(chinese, chinese.len(), link),
+            format!(" {link} ")
+        );
+        assert_eq!(
+            super::composer_reference_insertion("看看 ", "看看 ".len(), link),
+            format!("{link} ")
+        );
+        assert_eq!(
+            super::composer_reference_insertion("hello world", 5, link),
+            format!(" {link}")
+        );
+        assert_eq!(
+            super::composer_reference_insertion("hello world", 6, link),
+            format!("{link} ")
+        );
+        let emoji = "a🎉b";
+        let after_emoji = "a🎉".len();
+        assert_eq!(
+            super::composer_reference_insertion(emoji, after_emoji, link),
+            format!(" {link} ")
+        );
     }
 }
