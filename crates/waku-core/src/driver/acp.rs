@@ -119,6 +119,10 @@ fn launch_for(
             args: vec!["acp".into()],
             env: Vec::new(),
         }),
+        ProviderKind::DeepSeek => Ok(AcpLaunch {
+            args: vec!["acp".into()],
+            env: Vec::new(),
+        }),
         _ => Err(anyhow!(
             "{} does not speak the Agent Client Protocol",
             provider.display_name()
@@ -432,7 +436,18 @@ pub(crate) fn catalog_agent(
     binary: &Path,
     cwd: &Path,
 ) -> anyhow::Result<AcpAgent> {
+    catalog_agent_with_env(provider, binary, cwd, Vec::new())
+}
+
+pub(crate) fn catalog_agent_with_env(
+    provider: ProviderKind,
+    binary: &Path,
+    cwd: &Path,
+    extra_env: Vec<(String, String)>,
+) -> anyhow::Result<AcpAgent> {
     let launch = launch_for(provider, binary, RuntimeMode::Ask, None)?;
+    let mut launch = launch;
+    launch.env.extend(extra_env);
     sdk_agent(
         provider,
         binary,
@@ -1292,7 +1307,8 @@ async fn run_sdk_connection(
             } else {
                 None
             };
-            let strict_resume = initial_respawn.is_some();
+            let strict_resume = initial_respawn.is_some()
+                || (provider == ProviderKind::DeepSeek && resume_session_id.is_some());
             let (mut session_id, modes, mut config_options) = establish_session(
                 &connection,
                 &initialize,
@@ -2533,6 +2549,7 @@ fn desired_access_mode(
 fn reasoning_effort_config_id(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Antigravity => "thinking_level",
+        ProviderKind::DeepSeek => "reasoning_effort",
         ProviderKind::Kimi => "thinking",
         _ => "mode",
     }
@@ -2912,7 +2929,7 @@ async fn apply_model(
         }
         return true;
     };
-    if provider == ProviderKind::Antigravity {
+    if matches!(provider, ProviderKind::Antigravity | ProviderKind::DeepSeek) {
         if let Some(option) = config_options
             .and_then(|options| find_config_option(options, SessionConfigOptionCategory::Model))
         {
@@ -4540,6 +4557,103 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .category(category)
+    }
+
+    #[test]
+    fn deepseek_launches_its_supported_acp_profile() {
+        let launch = launch_for(
+            ProviderKind::DeepSeek,
+            Path::new("/usr/local/bin/dsh"),
+            RuntimeMode::Ask,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(launch.args, vec!["acp".to_owned()]);
+        assert!(launch.env.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a configured DSH profile and Node.js 24.9 or newer"]
+    fn deepseek_live_acp_smoke_uses_configured_route() {
+        let binary = crate::command_env::find_executable("dsh")
+            .expect("DeepSeek Harness is not installed");
+        let models = crate::model_catalog::discover_catalog(ProviderKind::DeepSeek, &binary).0;
+        let requested = std::env::var("AGENTOS_DSH_SMOKE_MODEL").ok();
+        let model = models
+            .into_iter()
+            .find(|model| {
+                requested.as_deref().is_some_and(|requested| {
+                    model.id == requested || model.name.eq_ignore_ascii_case(requested)
+                }) || (requested.is_none() && model.is_default)
+            })
+            .expect("DSH did not advertise the requested or current default model");
+        let cwd = std::env::current_dir().expect("current workspace");
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = AcpDriver::start(
+            ProviderKind::DeepSeek,
+            DriverStartOptions {
+                binary,
+                cwd,
+                mode: RuntimeMode::Ask,
+                model: Some(model.id),
+                reasoning_effort: model.default_reasoning_effort,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor: None,
+            },
+            events,
+        )
+        .expect("DSH ACP driver should start");
+        let mut text = String::new();
+        let mut connected = false;
+        loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(120))
+                .expect("DSH should respond within two minutes")
+            {
+                DriverEvent::Connected {
+                    provider_cursor: Some(ProviderResumeCursor::DeepSeek { .. }),
+                } => {
+                    connected = true;
+                    driver.prompt("请只回复：DSH_LUNA_REAL_OK".into());
+                }
+                DriverEvent::TextDelta(chunk) => text.push_str(&chunk),
+                DriverEvent::TurnFinished { success, .. } => {
+                    assert!(success, "DSH model turn failed: {text}");
+                    break;
+                }
+                DriverEvent::Error(error) => panic!("DSH ACP turn failed: {error}"),
+                _ => {}
+            }
+        }
+        assert!(connected, "DSH ACP session never connected");
+        assert!(text.contains("DSH_LUNA_REAL_OK"), "unexpected response: {text}");
+        drop(driver);
+    }
+
+    #[test]
+    #[ignore = "requires a configured DSH profile and Node.js 24.9 or newer"]
+    fn deepseek_live_acp_catalog_does_not_persist_probe_sessions() {
+        let binary = crate::command_env::find_executable("dsh")
+            .expect("DeepSeek Harness is not installed");
+        let profile = crate::agent_profiles::resolve_isolated_profile(ProviderKind::DeepSeek)
+            .expect("DeepSeek profile should resolve")
+            .expect("DeepSeek profile should be enabled");
+        let sessions = profile.directory.join("sessions");
+        let before = std::fs::read_dir(&sessions)
+            .map(|entries| entries.count())
+            .unwrap_or_default();
+
+        let models = crate::model_catalog::discover_catalog(ProviderKind::DeepSeek, &binary).0;
+
+        let after = std::fs::read_dir(&sessions)
+            .map(|entries| entries.count())
+            .unwrap_or_default();
+        assert!(!models.is_empty(), "DSH ACP did not advertise any models");
+        assert_eq!(after, before, "catalog discovery wrote a session to DSH history");
     }
 
     #[test]

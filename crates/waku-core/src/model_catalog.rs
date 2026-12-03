@@ -146,7 +146,7 @@ pub fn discover_catalog(
         ProviderKind::Codex => (discover_codex_models(binary), None),
         ProviderKind::Claude => (discover_claude_models(binary), None),
         ProviderKind::Cursor => (discover_cursor_models(binary), None),
-        ProviderKind::DeepSeek => discover_deepseek_catalog(binary),
+        ProviderKind::DeepSeek => (discover_deepseek_models_via_acp(binary), None),
         ProviderKind::Fx => (discover_fx_models(binary), None),
         ProviderKind::OpenCode => crate::opencode_session::discover_catalog(binary),
         ProviderKind::Grok => (discover_grok_models(binary), None),
@@ -697,21 +697,159 @@ fn parse_cursor_models(output: &str) -> Vec<ProviderModel> {
         .collect()
 }
 
-fn discover_deepseek_catalog(
-    binary: &Path,
-) -> (Vec<ProviderModel>, Option<Vec<ProviderAgentPreset>>) {
-    let Ok(server) = crate::deepseek_pool::acquire(binary) else {
-        return (Vec::new(), None);
+struct TemporaryDeepSeekCatalogHome(PathBuf);
+
+impl Drop for TemporaryDeepSeekCatalogHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_private_profile_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o700))?;
+    }
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(&source_path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            copy_private_profile_tree(&source_path, &destination_path)?;
+        } else if metadata.is_file() {
+            std::fs::copy(&source_path, &destination_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    &destination_path,
+                    std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o700),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn temporary_deepseek_catalog_home() -> anyhow::Result<TemporaryDeepSeekCatalogHome> {
+    let profile = crate::agent_profiles::resolve_isolated_profile(ProviderKind::DeepSeek)?
+        .ok_or_else(|| anyhow::anyhow!("DeepSeek Harness profile is unavailable"))?;
+    let home = std::env::temp_dir().join(format!(
+        "waku-dsh-catalog-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&home)?;
+    let guard = TemporaryDeepSeekCatalogHome(home);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    for name in ["settings.yaml", ".anonymous-user-id"] {
+        let source = profile.directory.join(name);
+        if source.is_file() {
+            std::fs::copy(&source, guard.0.join(name))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&source)?.permissions().mode() & 0o700;
+                std::fs::set_permissions(
+                    guard.0.join(name),
+                    std::fs::Permissions::from_mode(mode),
+                )?;
+            }
+        }
+    }
+    for name in ["storages", "profiles/acp"] {
+        let source = profile.directory.join(name);
+        if source.is_dir() {
+            copy_private_profile_tree(&source, &guard.0.join(name))?;
+        }
+    }
+    Ok(guard)
+}
+
+fn discover_deepseek_models_via_acp(binary: &Path) -> Vec<ProviderModel> {
+    let Ok(cwd) = crate::acp_session::catalog_working_directory() else {
+        return Vec::new();
     };
-    let models = server
-        .rpc("llm.models", json!({}))
-        .map(|catalog| parse_deepseek_model_catalog(&catalog))
-        .unwrap_or_default();
-    let presets = server
-        .rpc("agentPreset.list", json!({}))
-        .ok()
-        .map(|roster| parse_deepseek_agent_presets(&roster));
-    (models, presets)
+    let Ok(catalog_home) = temporary_deepseek_catalog_home() else {
+        let _ = std::fs::remove_dir_all(&cwd);
+        return Vec::new();
+    };
+    let Ok(agent) = crate::driver::catalog_agent_with_env(
+        ProviderKind::DeepSeek,
+        binary,
+        &cwd,
+        vec![("DSH_HOME".into(), catalog_home.0.to_string_lossy().into_owned())],
+    ) else {
+        let _ = std::fs::remove_dir_all(&cwd);
+        return Vec::new();
+    };
+    let cwd_for_rpc = cwd.clone();
+    let request = Client
+        .builder()
+        .name("waku-dsh-model-discovery")
+        .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
+            connection
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(ClientCapabilities::new().terminal(false))
+                        .client_info(Implementation::new("waku", env!("CARGO_PKG_VERSION"))),
+                )
+                .block_task()
+                .await?;
+            let response = connection
+                .send_request(UntypedMessage::new(
+                    "session/new",
+                    json!({ "cwd": cwd_for_rpc, "mcpServers": [] }),
+                )?)
+                .block_task()
+                .await?;
+            if let Some(session_id) = response.get("sessionId").and_then(Value::as_str) {
+                let _ = connection
+                    .send_request(UntypedMessage::new(
+                        "session/close",
+                        json!({ "sessionId": session_id }),
+                    )?)
+                    .block_task()
+                    .await;
+            }
+            Ok::<Value, agent_client_protocol::Error>(response)
+        });
+    let response = smol::block_on(smol::future::race(
+        async move { request.await.map_err(anyhow::Error::new) },
+        async move {
+            smol::Timer::after(CURSOR_ACP_DISCOVERY_TIMEOUT).await;
+            Err(anyhow::anyhow!("DeepSeek model discovery timed out"))
+        },
+    ));
+    let _ = std::fs::remove_dir_all(&cwd);
+    let Ok(response) = response else {
+        return Vec::new();
+    };
+
+    parse_deepseek_acp_models(&response)
+}
+
+fn parse_deepseek_acp_models(response: &Value) -> Vec<ProviderModel> {
+    let mut models = parse_antigravity_models(response);
+    for model in &mut models {
+        let Ok(Value::Array(route)) = serde_json::from_str::<Value>(&model.id) else {
+            continue;
+        };
+        if let [Value::String(provider), Value::String(_model)] = route.as_slice() {
+            model.sub_provider = Some(display_name_from_slug(provider));
+        }
+    }
+    models
 }
 
 fn parse_deepseek_agent_presets(roster: &Value) -> Vec<ProviderAgentPreset> {
@@ -1739,6 +1877,52 @@ mod tests {
         assert_eq!(read_models_file(&path), None);
 
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn deepseek_acp_catalog_keeps_opaque_routes_and_exposes_reasoning_effort() {
+        let response = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"buddy-qoder\",\"qoder/DeepSeek-Flash\"]",
+                    "options": [{
+                        "group": "buddy-qoder",
+                        "name": "Buddy2API Qoder",
+                        "options": [{
+                            "value": "[\"buddy-qoder\",\"qoder/DeepSeek-Flash\"]",
+                            "name": "DeepSeek-Flash"
+                        }]
+                    }]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "medium",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "medium", "name": "Medium"}
+                    ]
+                }
+            ]
+        });
+
+        let models = parse_deepseek_acp_models(&response);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "[\"buddy-qoder\",\"qoder/DeepSeek-Flash\"]");
+        assert_eq!(models[0].name, "DeepSeek-Flash");
+        assert_eq!(models[0].sub_provider.as_deref(), Some("Buddy Qoder"));
+        assert!(models[0].is_default);
+        assert_eq!(
+            models[0].default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(models[0].reasoning_efforts.len(), 2);
     }
 
     #[test]
