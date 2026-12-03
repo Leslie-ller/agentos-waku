@@ -55,13 +55,34 @@ pub const AMBIENT_CREDENTIAL_KEYS: &[&str] = &[
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_GENAI_USE_VERTEXAI",
+    "BUDDY_QODER_API_KEY",
+    "BUDDY_WORKBUDDY_API_KEY",
+    "BUDDY_LOOMY_API_KEY",
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct IsolatedProfile {
     pub env_key: &'static str,
     pub directory: PathBuf,
     pub extra_env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for IsolatedProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IsolatedProfile")
+            .field("env_key", &self.env_key)
+            .field("directory", &self.directory)
+            .field(
+                "extra_env_keys",
+                &self
+                    .extra_env
+                    .iter()
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 pub fn default_runtime_data_dir() -> PathBuf {
@@ -194,6 +215,7 @@ pub fn resolve_isolated_profile_under(
         }
         ProviderKind::DeepSeek => {
             bridge_deepseek_default_model(&resolved, &mut extra_env);
+            bridge_deepseek_provider_credentials(&resolved, user_home, &mut extra_env);
         }
         _ => {}
     }
@@ -475,6 +497,84 @@ fn bridge_deepseek_default_model(dsh_home: &Path, extra_env: &mut Vec<(String, S
     if let (Some(provider), Some(model)) = (pick("provider"), pick("model")) {
         extra_env.push(("DEEPSEEK_ACP_PROVIDER".into(), provider));
         extra_env.push(("DEEPSEEK_ACP_MODEL".into(), model));
+    }
+}
+
+/// DSH's Buddy2API providers store their API keys in AgentDock's owner-only
+/// secret files, while the isolated DSH profile only contains each provider's
+/// `apiKeyEnv` name. Bridge those credentials into the DSH child process so
+/// profile isolation does not make configured routes unusable.
+fn bridge_deepseek_provider_credentials(
+    dsh_home: &Path,
+    user_home: Option<&Path>,
+    extra_env: &mut Vec<(String, String)>,
+) {
+    let Some(user_home) = user_home else {
+        return;
+    };
+    let Ok(raw) = fs::read_to_string(dsh_home.join("settings.yaml")) else {
+        return;
+    };
+    let Ok(doc) = serde_saphyr::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(providers) = doc
+        .get("llm-pi-ai")
+        .and_then(|value| value.get("providers"))
+    else {
+        return;
+    };
+
+    for (provider_id, channel, expected_env) in [
+        ("buddy-qoder", "qoder", "BUDDY_QODER_API_KEY"),
+        (
+            "buddy-workbuddy",
+            "workbuddy",
+            "BUDDY_WORKBUDDY_API_KEY",
+        ),
+        ("buddy-loomy", "loomy", "BUDDY_LOOMY_API_KEY"),
+    ] {
+        let configured_env = providers
+            .get(provider_id)
+            .and_then(|provider| provider.get("apiKeyEnv"))
+            .and_then(Value::as_str);
+        if configured_env != Some(expected_env) {
+            continue;
+        }
+
+        let secret_path = user_home
+            .join(".agentdock")
+            .join("secrets")
+            .join(format!("buddy-dsh-{channel}.json"));
+        let Ok(metadata) = fs::symlink_metadata(&secret_path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                continue;
+            }
+        }
+
+        let Ok(raw_secret) = fs::read_to_string(&secret_path) else {
+            continue;
+        };
+        let Ok(secret) = serde_json::from_str::<Value>(&raw_secret) else {
+            continue;
+        };
+        let Some(key) = secret
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        else {
+            continue;
+        };
+        extra_env.push((expected_env.to_owned(), key.to_owned()));
     }
 }
 
@@ -925,6 +1025,90 @@ mod tests {
 
         let config = fs::read_to_string(profile.directory.join("config.toml")).unwrap();
         assert!(config.contains("cli_auth_credentials_store = \"file\""));
+        let _ = fs::remove_dir_all(sandbox);
+    }
+
+    #[test]
+    fn deepseek_profile_bridges_only_configured_owner_only_buddy_credentials() {
+        let sandbox = unique_temp_dir("dsh-credentials");
+        let fake_home = sandbox.join("home");
+        let secrets = fake_home.join(".agentdock/secrets");
+        fs::create_dir_all(&secrets).unwrap();
+        let root = sandbox.join("profiles");
+        let profile = root.join("deepseek");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            profile.join("settings.yaml"),
+            r#"llm-pi-ai:
+  providers:
+    buddy-qoder:
+      apiKeyEnv: BUDDY_QODER_API_KEY
+    buddy-workbuddy:
+      apiKeyEnv: BUDDY_WORKBUDDY_API_KEY
+    buddy-loomy:
+      apiKeyEnv: BUDDY_LOOMY_API_KEY
+"#,
+        )
+        .unwrap();
+        fs::write(
+            secrets.join("buddy-dsh-qoder.json"),
+            r#"{"key":"qoder-test-secret"}"#,
+        )
+        .unwrap();
+        fs::write(
+            secrets.join("buddy-dsh-workbuddy.json"),
+            r#"{"key":"workbuddy-test-secret"}"#,
+        )
+        .unwrap();
+        fs::write(
+            secrets.join("buddy-dsh-loomy.json"),
+            r#"{"key":"loomy-test-secret"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in [
+                "buddy-dsh-qoder.json",
+                "buddy-dsh-workbuddy.json",
+                "buddy-dsh-loomy.json",
+            ] {
+                fs::set_permissions(
+                    secrets.join(name),
+                    fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }
+        }
+
+        let mut env = vec![
+            ("BUDDY_QODER_API_KEY".into(), "ambient-qoder".into()),
+            ("BUDDY_WORKBUDDY_API_KEY".into(), "ambient-workbuddy".into()),
+            ("BUDDY_LOOMY_API_KEY".into(), "ambient-loomy".into()),
+            ("PATH".into(), "/usr/bin".into()),
+        ];
+        let profile = apply_to_env_vec_under(
+            ProviderKind::DeepSeek,
+            &mut env,
+            &root,
+            Some(&fake_home),
+            false,
+        )
+        .unwrap()
+        .expect("DeepSeek isolated profile");
+        let debug = format!("{profile:?}");
+        assert!(!debug.contains("qoder-test-secret"));
+        assert!(!debug.contains("workbuddy-test-secret"));
+        assert!(!debug.contains("loomy-test-secret"));
+        let env = env.into_iter().collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env.get("BUDDY_QODER_API_KEY").unwrap(), "qoder-test-secret");
+        assert_eq!(
+            env.get("BUDDY_WORKBUDDY_API_KEY").unwrap(),
+            "workbuddy-test-secret"
+        );
+        assert_eq!(env.get("BUDDY_LOOMY_API_KEY").unwrap(), "loomy-test-secret");
+        assert_eq!(env.get("PATH").unwrap(), "/usr/bin");
+
         let _ = fs::remove_dir_all(sandbox);
     }
 
