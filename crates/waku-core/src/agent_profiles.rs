@@ -1119,8 +1119,8 @@ mod tests {
         assert_eq!(env.get("BUDDY_LOOMY_API_KEY").unwrap(), "loomy-test-secret");
         assert_eq!(env.get("PATH").unwrap(), "/usr/bin");
 
-        fs::remove_file(profile.join("settings.yaml")).unwrap();
-        let acp = profile.join("profiles/acp");
+        fs::remove_file(profile.directory.join("settings.yaml")).unwrap();
+        let acp = profile.directory.join("profiles/acp");
         fs::create_dir_all(&acp).unwrap();
         fs::write(
             acp.join("cordis.patch.yml"),
