@@ -688,7 +688,9 @@ fn decode_step(
                         let Some((etag, ewt)) = er.read_tag() else {
                             break;
                         };
-                        if etag == 1 && ewt == 2 {
+                        // `CortexStepErrorMessage` encodes `Error` at field 3 (`24.3`) in
+                        // modern `agy` builds (and field 1 in older fixtures).
+                        if matches!(etag, 1 | 3) && ewt == 2 {
                             if let Some(err_bytes) = er.read_bytes() {
                                 step.error = Some(decode_error_details(err_bytes));
                             }
@@ -1080,7 +1082,10 @@ fn extract_background_items(
 }
 
 fn extract_turn_failure(steps: &[DecodedStep], after_idx: i64) -> Option<(String, bool)> {
-    let last = steps.iter().rev().find(|s| s.idx > after_idx)?;
+    let last = steps
+        .iter()
+        .rev()
+        .find(|s| s.idx > after_idx && s.task_details.is_none() && s.subagent.is_none())?;
     let err = last.error.as_ref()?;
     let terminal_banner = err.user_error_message.trim().trim_end_matches('.')
         == "Agent execution terminated due to error";
@@ -2277,6 +2282,47 @@ mod tests {
             extract_turn_failure(&[step_claude], 1).expect("claude failure");
         assert!(is_invalid_claude);
         assert!(msg_claude.contains("Could not process image"), "{msg_claude}");
+
+        // Real `agy` builds encode `CortexStepErrorMessage.error` under field 24.3
+        // with `status = STEP_STATUS_DONE (3)` and the terminal banner at 24.3.1.
+        let mut model_err_details = Vec::new();
+        encode_field_str(
+            1,
+            "Agent execution terminated due to error.",
+            &mut model_err_details,
+        );
+        encode_field_str(
+            2,
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            &mut model_err_details,
+        );
+        let mut step_error_msg = Vec::new();
+        encode_field_bytes(3, &model_err_details, &mut step_error_msg);
+        encode_field_varint(5, 1, &mut step_error_msg);
+        let mut payload = Vec::new();
+        encode_field_varint(1, STEP_TYPE_ERROR as u64, &mut payload);
+        encode_field_varint(4, STEP_STATUS_DONE as u64, &mut payload);
+        encode_field_bytes(24, &step_error_msg, &mut payload);
+        let decoded_24_3 = decode_step(4, STEP_STATUS_DONE, None, &payload);
+        assert!(decoded_24_3.error.is_some(), "24.3 error must decode");
+
+        // A later detached background task step must not shadow the foreground error step.
+        let mut detached_bg = DecodedStep {
+            idx: 5,
+            status: STEP_STATUS_DONE,
+            ..Default::default()
+        };
+        detached_bg.task_details = Some(DecodedTaskDetails {
+            id: "bg-1".into(),
+            ..Default::default()
+        });
+        let (msg_model, is_invalid_model) =
+            extract_turn_failure(&[decoded_24_3, detached_bg], 3).expect("24.3 model failure");
+        assert!(!is_invalid_model);
+        assert_eq!(
+            msg_model,
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        );
     }
 
     #[test]
