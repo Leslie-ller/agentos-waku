@@ -57,7 +57,15 @@ pub fn command_for_provider(
     provider: crate::model::ProviderKind,
     program: impl AsRef<OsStr>,
 ) -> anyhow::Result<Command> {
+    let program = program.as_ref();
     let mut cmd = command(program);
+    #[cfg(target_os = "macos")]
+    if provider == crate::model::ProviderKind::DeepSeek {
+        let path = child_search_path(Path::new(program));
+        if let Some(path) = deepseek_node_path(path.as_deref()) {
+            cmd.env("PATH", path);
+        }
+    }
     crate::agent_profiles::apply_to_command(provider, &mut cmd)?;
     Ok(cmd)
 }
@@ -91,6 +99,22 @@ fn child_search_path(program: &Path) -> Option<OsString> {
     let mut seen = HashSet::new();
     directories.retain(|directory| seen.insert(directory.clone()));
     std::env::join_paths(directories).ok()
+}
+
+/// DSH's npm launcher needs Node 24.9+. Homebrew's node@24 is keg-only,
+/// so a desktop launch otherwise finds the older, globally linked node first.
+#[cfg(target_os = "macos")]
+pub(crate) fn deepseek_node_path(path: Option<&OsStr>) -> Option<OsString> {
+    let node_bin = ["/opt/homebrew/opt/node@24/bin", "/usr/local/opt/node@24/bin"]
+        .into_iter()
+        .map(Path::new)
+        .find(|bin| bin.join("node").is_file())?;
+    let directories = path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|directory| directory != node_bin);
+    std::env::join_paths(std::iter::once(node_bin.to_path_buf()).chain(directories)).ok()
 }
 
 /// A command that never flashes a console window.

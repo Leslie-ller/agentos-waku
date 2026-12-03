@@ -394,6 +394,18 @@ fn sdk_agent(
         })
         .collect::<Vec<_>>();
     crate::agent_profiles::apply_to_env_vec(provider, &mut environment)?;
+    #[cfg(target_os = "macos")]
+    if provider == ProviderKind::DeepSeek {
+        let path = environment
+            .iter()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| std::ffi::OsString::from(value.as_str()))
+            .or_else(|| std::env::var_os("PATH"));
+        if let Some(path) = crate::command_env::deepseek_node_path(path.as_deref()) {
+            environment.retain(|(name, _)| name != "PATH");
+            environment.push(("PATH".into(), path.to_string_lossy().into_owned()));
+        }
+    }
     environment.append(&mut launch.env);
     environment.extend(computer_env);
 
@@ -1307,8 +1319,13 @@ async fn run_sdk_connection(
             } else {
                 None
             };
-            let strict_resume = initial_respawn.is_some()
-                || (provider == ProviderKind::DeepSeek && resume_session_id.is_some());
+            let resume_policy = if provider == ProviderKind::DeepSeek {
+                ResumePolicy::DeepSeek
+            } else if initial_respawn.is_some() {
+                ResumePolicy::Strict
+            } else {
+                ResumePolicy::AllowNew
+            };
             let (mut session_id, modes, mut config_options) = establish_session(
                 &connection,
                 &initialize,
@@ -1316,7 +1333,7 @@ async fn run_sdk_connection(
                 &cwd,
                 &mcp_servers,
                 &suppress_session_updates,
-                strict_resume,
+                resume_policy,
             )
             .await?;
 
@@ -2208,7 +2225,7 @@ async fn run_sdk_connection(
                             &cwd,
                             &mcp_servers,
                             &suppress_session_updates,
-                            false,
+                            ResumePolicy::AllowNew,
                         )
                         .await
                         {
@@ -2415,6 +2432,13 @@ async fn run_sdk_connection(
     Ok(respawn_out.lock().take())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumePolicy {
+    AllowNew,
+    Strict,
+    DeepSeek,
+}
+
 async fn establish_session(
     connection: &ConnectionTo<Agent>,
     initialize: &InitializeResponse,
@@ -2422,31 +2446,34 @@ async fn establish_session(
     cwd: &Path,
     mcp_servers: &[McpServer],
     suppress_session_updates: &AtomicBool,
-    strict_resume: bool,
+    policy: ResumePolicy,
 ) -> agent_client_protocol::Result<(
     SessionId,
     Option<SessionModeState>,
     Option<Vec<SessionConfigOption>>,
 )> {
     if let Some(existing) = resume_session_id {
-        if initialize
-            .agent_capabilities
-            .session_capabilities
-            .resume
-            .is_some()
-            && let Ok(response) = connection
+        if initialize.agent_capabilities.session_capabilities.resume.is_some() {
+            let response = connection
                 .send_request(
                     ResumeSessionRequest::new(existing.to_owned(), cwd)
                         .mcp_servers(mcp_servers.to_vec()),
                 )
                 .block_task()
-                .await
-        {
-            return Ok((
-                SessionId::new(existing.to_owned()),
-                response.modes,
-                response.config_options,
-            ));
+                .await;
+            match response {
+                Ok(response) => {
+                    return Ok((
+                        SessionId::new(existing.to_owned()),
+                        response.modes,
+                        response.config_options,
+                    ));
+                }
+                Err(error) if policy == ResumePolicy::DeepSeek && !initialize.agent_capabilities.load_session => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
         }
 
         if initialize.agent_capabilities.load_session {
@@ -2459,16 +2486,24 @@ async fn establish_session(
                 .block_task()
                 .await;
             suppress_session_updates.store(false, Ordering::Release);
-            if let Ok(response) = response {
-                return Ok((
-                    SessionId::new(existing.to_owned()),
-                    response.modes,
-                    response.config_options,
-                ));
+            match response {
+                Ok(response) => {
+                    return Ok((
+                        SessionId::new(existing.to_owned()),
+                        response.modes,
+                        response.config_options,
+                    ));
+                }
+                Err(error) if policy == ResumePolicy::DeepSeek => return Err(error),
+                Err(_) => {}
             }
         }
 
-        if strict_resume {
+        if policy == ResumePolicy::DeepSeek {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("DeepSeek Harness does not advertise session/resume or session/load"));
+        }
+        if policy == ResumePolicy::Strict {
             return Err(agent_client_protocol::Error::internal_error().data(format!(
                 "failed to resume existing ACP session {existing} during automatic recovery"
             )));

@@ -58,6 +58,7 @@ pub const AMBIENT_CREDENTIAL_KEYS: &[&str] = &[
     "BUDDY_QODER_API_KEY",
     "BUDDY_WORKBUDDY_API_KEY",
     "BUDDY_LOOMY_API_KEY",
+    "BUDDY_FLASH_AUTO_API_KEY",
 ];
 
 #[derive(Clone, Eq, PartialEq)]
@@ -512,40 +513,47 @@ fn bridge_deepseek_provider_credentials(
     let Some(user_home) = user_home else {
         return;
     };
-    let Ok(raw) = fs::read_to_string(dsh_home.join("settings.yaml")) else {
-        return;
-    };
-    let Ok(doc) = serde_saphyr::from_str::<Value>(&raw) else {
-        return;
-    };
-    let Some(providers) = doc
-        .get("llm-pi-ai")
-        .and_then(|value| value.get("providers"))
-    else {
+    // DSH migrates settings.yaml into Cordis profile patches on startup.
+    // Read the active patch first, even when both layouts exist during migration.
+    let profile_patch = fs::read_to_string(dsh_home.join("profiles/acp/cordis.patch.yml"))
+        .ok()
+        .and_then(|raw| serde_saphyr::from_str::<Vec<Value>>(&raw).ok());
+    let settings = fs::read_to_string(dsh_home.join("settings.yaml"))
+        .ok()
+        .and_then(|raw| serde_saphyr::from_str::<Value>(&raw).ok());
+    let patch_providers = profile_patch.as_deref().and_then(|entries| {
+        entries.iter().rev().find_map(|entry| {
+            (entry.get("id")?.as_str()? == "llm-pi-ai")
+                .then(|| entry.get("config")?.get("providers"))
+                .flatten()
+        })
+    });
+    let providers = patch_providers.or_else(|| settings.as_ref()?.get("llm-pi-ai")?.get("providers"));
+    let Some(providers) = providers else {
         return;
     };
 
-    for (provider_id, channel, expected_env) in [
-        ("buddy-qoder", "qoder", "BUDDY_QODER_API_KEY"),
-        (
-            "buddy-workbuddy",
-            "workbuddy",
-            "BUDDY_WORKBUDDY_API_KEY",
-        ),
-        ("buddy-loomy", "loomy", "BUDDY_LOOMY_API_KEY"),
+    for (provider_id, expected_env, port, file) in [
+        ("buddy-qoder", "BUDDY_QODER_API_KEY", 8787, "buddy-dsh-qoder.json"),
+        ("buddy-workbuddy", "BUDDY_WORKBUDDY_API_KEY", 8787, "buddy-dsh-workbuddy.json"),
+        ("buddy-loomy", "BUDDY_LOOMY_API_KEY", 8787, "buddy-dsh-loomy.json"),
+        ("buddy-flash-auto", "BUDDY_FLASH_AUTO_API_KEY", 8788, "buddy-flash-router.token"),
     ] {
-        let configured_env = providers
-            .get(provider_id)
-            .and_then(|provider| provider.get("apiKeyEnv"))
-            .and_then(Value::as_str);
-        if configured_env != Some(expected_env) {
+        let route = &providers[provider_id];
+        if route.get("apiKeyEnv").and_then(Value::as_str) != Some(expected_env) {
+            continue;
+        }
+        let Some(endpoint) = route.get("baseURL").and_then(Value::as_str) else {
+            continue;
+        };
+        // These credentials are for the two local services. A reused route ID
+        // or environment variable must never send them to a different host.
+        let allowed_endpoint = format!("http://127.0.0.1:{port}/v1");
+        if endpoint.trim_end_matches('/') != allowed_endpoint {
             continue;
         }
 
-        let secret_path = user_home
-            .join(".agentdock")
-            .join("secrets")
-            .join(format!("buddy-dsh-{channel}.json"));
+        let secret_path = user_home.join(".agentdock").join("secrets").join(file);
         let Ok(metadata) = fs::symlink_metadata(&secret_path) else {
             continue;
         };
@@ -563,15 +571,14 @@ fn bridge_deepseek_provider_credentials(
         let Ok(raw_secret) = fs::read_to_string(&secret_path) else {
             continue;
         };
-        let Ok(secret) = serde_json::from_str::<Value>(&raw_secret) else {
-            continue;
+        let secret = if file.ends_with(".json") {
+            serde_json::from_str::<Value>(&raw_secret)
+                .ok()
+                .and_then(|value| value.get("key")?.as_str().map(str::to_owned))
+        } else {
+            Some(raw_secret)
         };
-        let Some(key) = secret
-            .get("key")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-        else {
+        let Some(key) = secret.as_deref().map(str::trim).filter(|key| !key.is_empty()) else {
             continue;
         };
         extra_env.push((expected_env.to_owned(), key.to_owned()));
@@ -1042,10 +1049,13 @@ mod tests {
             r#"llm-pi-ai:
   providers:
     buddy-qoder:
+      baseURL: http://127.0.0.1:8787/v1
       apiKeyEnv: BUDDY_QODER_API_KEY
     buddy-workbuddy:
+      baseURL: http://127.0.0.1:8787/v1
       apiKeyEnv: BUDDY_WORKBUDDY_API_KEY
     buddy-loomy:
+      baseURL: http://127.0.0.1:8787/v1
       apiKeyEnv: BUDDY_LOOMY_API_KEY
 "#,
         )
@@ -1108,6 +1118,41 @@ mod tests {
         );
         assert_eq!(env.get("BUDDY_LOOMY_API_KEY").unwrap(), "loomy-test-secret");
         assert_eq!(env.get("PATH").unwrap(), "/usr/bin");
+
+        fs::remove_file(profile.join("settings.yaml")).unwrap();
+        let acp = profile.join("profiles/acp");
+        fs::create_dir_all(&acp).unwrap();
+        fs::write(
+            acp.join("cordis.patch.yml"),
+            r#"- id: llm-pi-ai
+  config:
+    providers:
+      buddy-workbuddy:
+        apiKeyEnv: BUDDY_WORKBUDDY_API_KEY
+        baseURL: http://127.0.0.1:8787/v1
+      buddy-qoder:
+        apiKeyEnv: BUDDY_QODER_API_KEY
+        baseURL: https://example.invalid/v1
+      buddy-flash-auto:
+        apiKeyEnv: BUDDY_FLASH_AUTO_API_KEY
+        baseURL: http://127.0.0.1:8788/v1
+"#,
+        )
+        .unwrap();
+        let flash_secret = secrets.join("buddy-flash-router.token");
+        fs::write(&flash_secret, "flash-test-secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&flash_secret, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut env = vec![("BUDDY_QODER_API_KEY".into(), "ambient-qoder".into())];
+        apply_to_env_vec_under(ProviderKind::DeepSeek, &mut env, &root, Some(&fake_home), false)
+            .unwrap();
+        let env = env.into_iter().collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env["BUDDY_WORKBUDDY_API_KEY"], "workbuddy-test-secret");
+        assert_eq!(env["BUDDY_FLASH_AUTO_API_KEY"], "flash-test-secret");
+        assert!(!env.contains_key("BUDDY_QODER_API_KEY"));
 
         let _ = fs::remove_dir_all(sandbox);
     }
