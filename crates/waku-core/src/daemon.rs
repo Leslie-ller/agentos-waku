@@ -282,6 +282,16 @@ impl Backend for WakuBackend {
                 }
                 Ok(ResponsePayload::ProviderProbe { probe, version })
             }
+            Command::CodexAccountStatus => Ok(ResponsePayload::CodexAccountStatus {
+                secondary_ready: crate::codex_accounts::secondary_ready()?,
+            }),
+            Command::SignInSecondaryCodexAccount => {
+                let binary = self.provider_binary(ProviderKind::Codex)?;
+                crate::codex_accounts::sign_in_secondary(&binary)?;
+                Ok(ResponsePayload::CodexAccountStatus {
+                    secondary_ready: true,
+                })
+            }
             Command::FetchPlanUsage {
                 provider,
                 binary_override,
@@ -453,6 +463,9 @@ impl Backend for WakuBackend {
                         } else {
                             preserve_daemon_checkpoints(existing, &mut session);
                             preserve_daemon_handoff_consumption(existing, &mut session);
+                            session.codex_secondary_account = session
+                                .codex_secondary_account
+                                .or(existing.codex_secondary_account);
                             *existing = session;
                         }
                     } else {
@@ -1045,6 +1058,9 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
         existing.service_tier = incoming.service_tier;
         existing.context_window = incoming.context_window;
         existing.agent_preset = incoming.agent_preset;
+        existing.codex_secondary_account = incoming
+            .codex_secondary_account
+            .or(existing.codex_secondary_account);
         if !incoming.parked_cursors.is_empty() {
             for entry in incoming.parked_cursors {
                 if entry.cursor.provider() == entry.provider {
@@ -1523,7 +1539,7 @@ impl WakuBackend {
 
         let (wake, _wake_events) = smol::channel::bounded(1);
         let (event_sender, _event_receiver) = driver::event_channel(wake);
-        let driver = driver::start_local(
+        let driver = driver::start_local_with_mcp(
             source.provider,
             DriverStartOptions {
                 binary: self.provider_binary(source.provider)?,
@@ -1537,6 +1553,8 @@ impl WakuBackend {
                 computer_use_enabled: false,
                 provider_cursor: source.provider_cursor.clone(),
             },
+            None,
+            source.codex_secondary_account.unwrap_or_default(),
             event_sender,
         )?;
         driver.fork(turns_to_remove)
@@ -1683,7 +1701,7 @@ impl WakuBackend {
 
         let (wake, _wake_events) = smol::channel::bounded(1);
         let (event_sender, _event_receiver) = driver::event_channel(wake);
-        let driver = driver::start_local(
+        let driver = driver::start_local_with_mcp(
             source.provider,
             DriverStartOptions {
                 binary: binary.to_owned(),
@@ -1697,6 +1715,8 @@ impl WakuBackend {
                 computer_use_enabled: false,
                 provider_cursor: source.provider_cursor.clone(),
             },
+            None,
+            source.codex_secondary_account.unwrap_or_default(),
             event_sender,
         )?;
         driver.rollback(rollback_turns)
@@ -1724,6 +1744,7 @@ impl WakuBackend {
         let previous = self.sessions.lock().remove(&session_id);
         drop(previous);
         let provider = decode_enum(&options.provider)?;
+        let mut codex_secondary_account = options.codex_secondary_account;
         let mut requested_cursor: Option<ProviderResumeCursor> = options
             .provider_cursor
             .map(serde_json::from_value)
@@ -1740,6 +1761,14 @@ impl WakuBackend {
                 state.sessions.iter_mut().find(|s| s.id == session_id)
             {
                 let _ = self.task_store.hydrate(stored_session);
+                if provider == ProviderKind::Codex {
+                    codex_secondary_account =
+                        codex_secondary_account.or(stored_session.codex_secondary_account);
+                    if stored_session.codex_secondary_account != codex_secondary_account {
+                        stored_session.codex_secondary_account = codex_secondary_account;
+                        switched = true;
+                    }
+                }
                 if stored_session.repair_mismatched_cursor() {
                     switched = true;
                 }
@@ -1818,8 +1847,13 @@ impl WakuBackend {
         };
         let (wake, _wake_events) = smol::channel::bounded(1);
         let (event_sender, event_receiver) = driver::event_channel(wake);
-        let handle =
-            driver::start_local_with_mcp(provider, options, mcp_companion, event_sender)?;
+        let handle = driver::start_local_with_mcp(
+            provider,
+            options,
+            mcp_companion,
+            codex_secondary_account.unwrap_or_default(),
+            event_sender,
+        )?;
         let supports_steer = handle.supports_steer();
         let db_path_for_loop = self.task_store.path().to_path_buf();
         // Keep a weak handle here so the event-forwarding thread cannot
@@ -2331,6 +2365,7 @@ impl crate::remote_mcp::RemoteMcpBackend for WakuBackend {
                 context_window: session.context_window.clone(),
                 agent_preset: session.agent_preset.clone(),
                 computer_use_enabled: false,
+                codex_secondary_account: session.codex_secondary_account,
                 provider_cursor: session
                     .provider_cursor
                     .as_ref()
@@ -3234,6 +3269,8 @@ fn handle_driver_command(
         | Command::GetSettings
         | Command::UpdateSettings { .. }
         | Command::ProbeProvider { .. }
+        | Command::CodexAccountStatus
+        | Command::SignInSecondaryCodexAccount
         | Command::FetchPlanUsage { .. }
         | Command::ProbeComputerPermissions { .. }
         | Command::LoadUsageHistory { .. }
@@ -4026,6 +4063,7 @@ for raw in sys.stdin:
                             context_window: None,
                             agent_preset: None,
                             computer_use_enabled: false,
+                            codex_secondary_account: None,
                             provider_cursor: None,
                         },
                     },
@@ -4213,6 +4251,7 @@ for raw in sys.stdin:
             context_window: None,
             agent_preset: None,
             computer_use_enabled: false,
+            codex_secondary_account: None,
             provider_cursor: None,
         };
 

@@ -147,6 +147,7 @@ pub struct DriverStartOptions {
     pub context_window: Option<String>,
     pub agent_preset: Option<String>,
     pub computer_use_enabled: bool,
+    pub codex_secondary_account: Option<bool>,
     pub provider_cursor: Option<ProviderResumeCursor>,
 }
 

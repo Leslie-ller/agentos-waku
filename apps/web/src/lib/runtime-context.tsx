@@ -499,7 +499,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           entry.lastDriverError = event.event.payload
         } else if (event.event.kind === 'planUsageUpdated') {
           queryClient.setQueryData<PlanUsage>(
-            daemonKeys.planUsage(config.address, current.provider),
+            daemonKeys.planUsage(
+              config.address,
+              current.provider,
+              current.provider === 'codex' && Boolean(session.codex_secondary_account),
+            ),
             event.event.payload as PlanUsage,
           )
         }
@@ -1468,6 +1472,7 @@ function mergeSessionSummary(previous: AgentSession, next: AgentSession): AgentS
     reasoning_effort: next.reasoning_effort,
     service_tier: next.service_tier,
     agent_preset: next.agent_preset,
+    codex_secondary_account: next.codex_secondary_account ?? previous.codex_secondary_account,
     status: next.status,
     updated_at: next.updated_at,
     last_reply_at: next.last_reply_at,

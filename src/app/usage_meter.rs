@@ -182,11 +182,20 @@ impl Waku {
         let provider = session.provider;
         let context = session.context_usage;
         let theme = Theme::current(cx);
-        let plan = self.plan_usage.get(&provider).cloned();
-        let error = self.plan_usage_error.get(&provider).cloned();
+        let second_codex =
+            provider == ProviderKind::Codex && session.codex_secondary_account.unwrap_or_default();
+        let plan = if second_codex {
+            self.codex_secondary_plan_usage.clone()
+        } else {
+            self.plan_usage.get(&provider).cloned()
+        };
+        let error = (!second_codex)
+            .then(|| self.plan_usage_error.get(&provider).cloned())
+            .flatten();
         // Fetchable but nothing cached yet: the panel shows a skeleton
         // whether the fetch is already in flight or lands on the next tick.
-        let plan_loading = plan.is_none()
+        let plan_loading = !second_codex
+            && plan.is_none()
             && error.is_none()
             && !self.plan_usage_unconfigured.contains(&provider)
             && PLAN_USAGE_PROVIDERS.contains(&provider);

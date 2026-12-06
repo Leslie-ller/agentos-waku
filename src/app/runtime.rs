@@ -2682,7 +2682,7 @@ impl Waku {
         }
     }
 
-    fn runtime_can_close(&self, session_id: Uuid) -> bool {
+    pub(super) fn runtime_can_close(&self, session_id: Uuid) -> bool {
         session_runtime_can_close(
             self.state
                 .sessions
@@ -2775,6 +2775,7 @@ impl Waku {
                 context_window,
                 agent_preset,
                 computer_use_enabled: self.state.computer_use_enabled,
+                codex_secondary_account: session.codex_secondary_account,
                 provider_cursor: session
                     .provider_cursor
                     .clone()
@@ -2960,6 +2961,7 @@ impl Waku {
                 driver: prepared.handle,
                 options_generation: Uuid::nil(),
                 restart_when_idle: false,
+                restart_for_codex_account: false,
                 events: prepared.events,
                 pending_events: VecDeque::new(),
                 pending_steers: VecDeque::new(),
@@ -3233,7 +3235,7 @@ impl Waku {
         if self
             .runtimes
             .get(&session_id)
-            .is_some_and(|runtime| runtime.restart_when_idle)
+            .is_some_and(|runtime| runtime.restart_when_idle || runtime.restart_for_codex_account)
             && self.runtime_can_close(session_id)
         {
             self.reset_session_runtime(session_id);
@@ -3715,7 +3717,10 @@ impl Waku {
                 }
             }
             runtime.stream_remeasure_pending = markdown_changed;
-            if keep_runtime && runtime.restart_when_idle && self.runtime_can_close(session_id) {
+            if keep_runtime
+                && (runtime.restart_when_idle || runtime.restart_for_codex_account)
+                && self.runtime_can_close(session_id)
+            {
                 runtime.driver.close();
                 changed = true;
             } else if keep_runtime {

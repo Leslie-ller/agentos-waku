@@ -47,8 +47,8 @@ export const daemonKeys = {
     [...daemonKeys.providers(address), 'catalog', provider, binaryOverride] as const,
   providerDetection: (address: string, provider: ProviderKind) =>
     [...daemonKeys.providers(address), 'detection', provider] as const,
-  planUsage: (address: string, provider: ProviderKind) =>
-    ['daemon', address, 'plan-usage', provider] as const,
+  planUsage: (address: string, provider: ProviderKind, secondaryCodex = false) =>
+    ['daemon', address, 'plan-usage', provider, secondaryCodex] as const,
   skills: (address: string) => ['daemon', address, 'skills'] as const,
   memoryLibrary: (address: string) => ['daemon', address, 'memory-library'] as const,
   usage: (address: string, window: UsageWindow) =>

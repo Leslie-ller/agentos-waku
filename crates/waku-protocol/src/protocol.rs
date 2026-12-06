@@ -149,6 +149,8 @@ pub enum Command {
         discover_models: bool,
         probe_version: bool,
     },
+    CodexAccountStatus,
+    SignInSecondaryCodexAccount,
     FetchPlanUsage {
         provider: ProviderKind,
         binary_override: Option<String>,
@@ -299,6 +301,9 @@ pub struct WireDriverStartOptions {
     pub context_window: Option<String>,
     pub agent_preset: Option<String>,
     pub computer_use_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_secondary_account: Option<bool>,
     pub provider_cursor: Option<Value>,
 }
 
@@ -415,6 +420,9 @@ pub enum ResponsePayload {
     ProviderProbe {
         probe: ProviderProbe,
         version: Option<String>,
+    },
+    CodexAccountStatus {
+        secondary_ready: bool,
     },
     PlanUsage {
         usage: Option<PlanUsage>,

@@ -460,6 +460,15 @@ activity.tool_calls: ツール呼び出し
 mode.supervised: 監督モード
 mode.auto_accept_edits: 編集を自動承認
 mode.auto: 自動
+codex_account.primary: "Codex アカウント A"
+codex_account.secondary: "Codex アカウント B"
+codex_account.add_secondary: "2 つ目の Codex アカウントを追加"
+codex_account.checking: "Codex アカウントを確認中…"
+codex_account.finish_in_browser: "ブラウザで Codex へのログインを完了してください"
+codex_account.invalid_response: "デーモンから無効な Codex アカウント情報が返されました"
+codex_account.sign_in_failed: "Codex にログインできませんでした：%{error}"
+codex_account.try_after_preparation: "Codex の準備が完了してからアカウントを切り替えてください"
+codex_account.switch_when_idle: "現在の作業が完了した後に Codex アカウントを切り替えます"
 mode.full_access: フルアクセス
 mode.supervised_description: コマンドの実行とファイル変更の前に確認します
 mode.auto_accept_edits_description: 編集は自動承認し、その他の操作は事前に確認します

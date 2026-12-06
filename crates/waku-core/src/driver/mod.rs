@@ -231,13 +231,14 @@ pub(crate) fn start_local(
     options: DriverStartOptions,
     events: DriverEventSender,
 ) -> anyhow::Result<DriverHandle> {
-    start_local_with_mcp(provider, options, None, events)
+    start_local_with_mcp(provider, options, None, false, events)
 }
 
 pub(crate) fn start_local_with_mcp(
     provider: ProviderKind,
     mut options: DriverStartOptions,
     mcp_companion: Option<crate::mcp_companion::McpCompanionLaunch>,
+    codex_secondary_account: bool,
     events: DriverEventSender,
 ) -> anyhow::Result<DriverHandle> {
     // Computer Use is experimental, so release builds never start its helper
@@ -247,9 +248,12 @@ pub(crate) fn start_local_with_mcp(
     options.computer_use_enabled =
         crate::computer_use::resolve_enabled(options.computer_use_enabled);
     let inner: Arc<dyn DriverControl> = match provider {
-        ProviderKind::Codex => {
-            Arc::new(codex::CodexDriver::start_with_mcp(options, mcp_companion, events)?)
-        }
+        ProviderKind::Codex => Arc::new(codex::CodexDriver::start_with_mcp(
+            options,
+            mcp_companion,
+            codex_secondary_account,
+            events,
+        )?),
         ProviderKind::Pi => Arc::new(pi::PiDriver::start(pi::PiFlavor::Pi, options, events)?),
         ProviderKind::OhMyPi => {
             Arc::new(pi::PiDriver::start(pi::PiFlavor::OhMyPi, options, events)?)

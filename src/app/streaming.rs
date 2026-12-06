@@ -580,14 +580,16 @@ impl Waku {
                 }
             }
             DriverEvent::PlanUsageUpdated(usage) => {
-                if let Some(provider) = self
-                    .state
-                    .sessions
-                    .iter()
-                    .find(|session| session.id == session_id)
-                    .map(|session| session.provider)
-                {
-                    self.plan_usage.insert(provider, usage);
+                if let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) {
+                    if session.provider != ProviderKind::Codex {
+                        self.plan_usage.insert(session.provider, usage);
+                    } else if !runtime.restart_for_codex_account {
+                        if session.codex_secondary_account.unwrap_or_default() {
+                            self.codex_secondary_plan_usage = Some(usage);
+                        } else {
+                            self.plan_usage.insert(ProviderKind::Codex, usage);
+                        }
+                    }
                 }
             }
             DriverEvent::GoalUpdated(goal) => {

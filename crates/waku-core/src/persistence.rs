@@ -1264,6 +1264,7 @@ impl StateStore {
         session.reasoning_effort = stored.reasoning_effort;
         session.service_tier = stored.service_tier;
         session.context_window = stored.context_window;
+        session.codex_secondary_account = stored.codex_secondary_account;
         session.context_usage = stored.context_usage;
         session.runtime_event_cursor = stored.runtime_event_cursor;
 
@@ -1562,6 +1563,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         service_tier: None,
         context_window: None,
         agent_preset: None,
+        codex_secondary_account: None,
         status: serde_json::from_value(serde_json::Value::String(status)).ok()?,
         created_at: created_at as u64,
         updated_at: updated_at as u64,

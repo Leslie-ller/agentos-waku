@@ -38,7 +38,11 @@ context_window?: string | null,
  * Currently populated by DeepSeek Harness, which locks this value once
  * conversation history exists.
  */
-agent_preset?: string | null, status: SessionStatus, created_at: number,
+agent_preset?: string | null,
+/**
+ * Uses the second local Codex login for this conversation.
+ */
+codex_secondary_account?: boolean, status: SessionStatus, created_at: number,
 /**
  * Any mutation, including title edits and truncation. Use
  * [`Self::last_reply_at`] for conversation recency.

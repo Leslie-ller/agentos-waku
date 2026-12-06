@@ -266,12 +266,13 @@ fn codex_profile_has_native_node_repl() -> bool {
 impl CodexDriver {
     #[cfg(test)]
     pub fn start(options: DriverStartOptions, events: DriverEventSender) -> anyhow::Result<Self> {
-        Self::start_with_mcp(options, None, events)
+        Self::start_with_mcp(options, None, false, events)
     }
 
     pub fn start_with_mcp(
         options: DriverStartOptions,
         mcp_companion: Option<crate::mcp_companion::McpCompanionLaunch>,
+        codex_secondary_account: bool,
         events: DriverEventSender,
     ) -> anyhow::Result<Self> {
         let DriverStartOptions {
@@ -315,6 +316,9 @@ impl CodexDriver {
             crate::model::ProviderKind::Codex,
             &binary,
         )?;
+        if codex_secondary_account {
+            crate::codex_accounts::use_secondary(&mut command)?;
+        }
         command.args(["app-server", "--stdio"]);
         configure_computer_use_command(&mut command, computer_use.as_ref());
         if let Some(companion) = mcp_companion.as_ref() {
@@ -901,6 +905,7 @@ impl CodexDriver {
                                                         &binary,
                                                         &cwd,
                                                         &request.prompt,
+                                                        codex_secondary_account,
                                                     ) {
                                                         let _ = commands.send(
                                                             CommandMessage::GeneratedTitle(title),
@@ -1273,8 +1278,17 @@ fn codex_title_turn_params(thread_id: &str, user_message: &str) -> Value {
 /// Codex app-server can persist a thread name but does not generate one. Match
 /// Codex Desktop's client-owned behavior with an isolated ephemeral turn, then
 /// hand the result back to the main writer for `thread/name/set`.
-fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Result<String> {
-    let mut command = crate::command_env::command(binary);
+fn generate_codex_title(
+    binary: &Path,
+    cwd: &Path,
+    prompt: &str,
+    codex_secondary_account: bool,
+) -> anyhow::Result<String> {
+    let mut command =
+        crate::command_env::command_for_provider(crate::model::ProviderKind::Codex, binary)?;
+    if codex_secondary_account {
+        crate::codex_accounts::use_secondary(&mut command)?;
+    }
     let command = command
         .args(["app-server", "--stdio"])
         .current_dir(cwd)
@@ -3192,6 +3206,7 @@ mod tests {
             &binary,
             &std::env::temp_dir(),
             "Find why provider-generated task titles never replace the first prompt and fix it.",
+            false,
         )
         .expect("Codex should generate a task title");
         assert!(!title.is_empty());

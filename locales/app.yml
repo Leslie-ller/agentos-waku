@@ -901,6 +901,24 @@ mode.auto_accept_edits:
   en: Auto-accept edits
 mode.auto:
   en: Auto
+codex_account.primary:
+  en: "Codex account A"
+codex_account.secondary:
+  en: "Codex account B"
+codex_account.add_secondary:
+  en: "Add a second Codex account"
+codex_account.checking:
+  en: "Checking Codex accounts…"
+codex_account.finish_in_browser:
+  en: "Finish signing in to Codex in your browser"
+codex_account.invalid_response:
+  en: "The daemon returned an invalid Codex account response"
+codex_account.sign_in_failed:
+  en: "Could not sign in to Codex: %{error}"
+codex_account.try_after_preparation:
+  en: "Switch accounts after Codex is ready"
+codex_account.switch_when_idle:
+  en: "Codex will switch accounts after the current work finishes"
 mode.full_access:
   en: Full access
 mode.supervised_description:

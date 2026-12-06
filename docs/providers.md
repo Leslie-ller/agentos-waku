@@ -182,6 +182,14 @@ turned out to already serve a session protocol; nobody had looked.
 
 ## Codex CLI
 
+On the macOS and Linux desktop, the Codex account menu in the composer uses
+the existing Waku login as account A. Choose **Add a second Codex account**
+and finish the browser sign-in once to add account B. The choice is saved
+for each conversation. If it changes during a reply, the current work can
+finish and the next message resumes the same local thread with the selected
+account. Both logins keep their credentials in separate profiles.
+
+
 **Launch** — `codex app-server --stdio`
 ([driver/codex.rs:164](../crates/waku-core/src/driver/codex.rs#L164)), plus `-c` config
 overrides when Computer Use is on.

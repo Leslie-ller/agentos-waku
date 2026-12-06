@@ -19,6 +19,7 @@ macro_rules! tr {
 
 pub mod acp_session;
 pub mod agent_profiles;
+mod codex_accounts;
 pub mod amp_session;
 pub(crate) mod antigravity_media;
 pub(crate) mod antigravity_watch;

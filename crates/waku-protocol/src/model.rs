@@ -1015,6 +1015,10 @@ pub struct AgentSession {
     /// conversation history exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_preset: Option<String>,
+    /// Uses the second local Codex login for this conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_secondary_account: Option<bool>,
     pub status: SessionStatus,
     pub created_at: u64,
     /// Any mutation, including title edits and truncation. Use
@@ -1112,6 +1116,7 @@ impl AgentSession {
             service_tier: None,
             context_window: None,
             agent_preset: None,
+            codex_secondary_account: None,
             status: SessionStatus::Idle,
             created_at: now,
             updated_at: now,
@@ -1151,6 +1156,7 @@ impl AgentSession {
             service_tier: None,
             context_window: None,
             agent_preset: None,
+            codex_secondary_account: self.codex_secondary_account,
             status: self.status,
             created_at: self.created_at,
             updated_at: self.updated_at,

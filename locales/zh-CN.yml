@@ -441,6 +441,15 @@ activity.tool_calls: 工具调用
 mode.supervised: 监督
 mode.auto_accept_edits: 自动接受修改
 mode.auto: 自动
+codex_account.primary: "Codex 账号 A"
+codex_account.secondary: "Codex 账号 B"
+codex_account.add_secondary: "添加第二个 Codex 账号"
+codex_account.checking: "正在检查 Codex 账号…"
+codex_account.finish_in_browser: "请在浏览器中完成 Codex 登录"
+codex_account.invalid_response: "后台返回的 Codex 账号信息无效"
+codex_account.sign_in_failed: "Codex 登录失败：%{error}"
+codex_account.try_after_preparation: "请等 Codex 准备好后再切换账号"
+codex_account.switch_when_idle: "当前工作结束后，Codex 将切换账号"
 mode.full_access: 完全访问
 mode.supervised_description: 执行命令或修改文件前先征求许可
 mode.auto_accept_edits_description: 自动批准文件修改，执行其他操作前先询问

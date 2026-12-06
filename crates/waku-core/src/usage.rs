@@ -1,7 +1,7 @@
 //! Account plan-usage limits per provider, read the way CodexBar reads them:
 //! Claude's OAuth credential (macOS keychain first, then
 //! `~/.claude/.credentials.json`) calls `api.anthropic.com/api/oauth/usage`; Codex's
-//! `~/.codex/auth.json` token calls the ChatGPT backend's usage endpoint;
+//! isolated Waku profile token calls the ChatGPT backend's usage endpoint;
 //! OpenCode Go's API key calls `opencode.ai/zen/go/v1/usage`; Grok answers
 //! the `x.ai/billing` extension request on a short-lived `grok agent stdio`
 //! probe. Payload shapes were verified against live responses or the
@@ -120,13 +120,11 @@ fn profile_plan_label(body: &Value) -> Option<String> {
     plan_label(subscription, tier)
 }
 
-/// Fetch the ChatGPT account's Codex rate limits: `~/.codex/auth.json` holds
-/// the OAuth token and account id, and the ChatGPT backend answers with the
-/// same primary/secondary windows the CLI's own status view shows. Blocking.
+/// Fetch the primary Waku Codex login's rate limits.
 pub fn fetch_codex_plan_usage() -> anyhow::Result<PlanUsage> {
-    let path = dirs::home_dir()
-        .ok_or_else(|| anyhow!(tr!("usage_error.no_home_directory")))?
-        .join(".codex/auth.json");
+    let profile = crate::agent_profiles::resolve_isolated_profile(crate::model::ProviderKind::Codex)?
+        .context("Codex profile is unavailable")?;
+    let path = profile.directory.join("auth.json");
     let auth: Value = serde_json::from_str(
         &std::fs::read_to_string(&path)
             .with_context(|| tr!("usage_error.read_file", path = path.display()))?,

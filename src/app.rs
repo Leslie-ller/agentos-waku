@@ -907,6 +907,7 @@ struct SessionRuntime {
     /// this runtime is replaced while the RPC is in flight.
     options_generation: Uuid,
     restart_when_idle: bool,
+    restart_for_codex_account: bool,
     events: Receiver<DriverEvent>,
     pending_events: VecDeque<DriverEvent>,
     /// Presentation metadata for steering messages awaiting the provider's
@@ -1174,6 +1175,7 @@ pub struct Waku {
     /// The provider row expanded on the Providers page, if any. The binary
     /// override input below edits this provider's entry.
     expanded_provider_settings: Option<ProviderKind>,
+    codex_account_state: codex_accounts::CodexAccountState,
     provider_path_input: Entity<TextInput>,
     computer_permissions: ComputerPermissions,
     computer_permission_tx: Sender<Result<ComputerPermissions, String>>,
@@ -1183,6 +1185,7 @@ pub struct Waku {
     /// Codex, and OpenCode Go over HTTPS; Grok through a stdio probe) and
     /// refreshed live by Codex's own stream. Frames read only this snapshot.
     plan_usage: HashMap<ProviderKind, crate::usage::PlanUsage>,
+    codex_secondary_plan_usage: Option<crate::usage::PlanUsage>,
     /// Why a provider's last fetch failed, kept alongside stale data for the
     /// meter's tooltip. Cleared by that provider's next success.
     plan_usage_error: HashMap<ProviderKind, String>,
@@ -1688,6 +1691,7 @@ mod activity_diff;
 mod autocomplete;
 mod background_work;
 mod branches;
+mod codex_accounts;
 mod command_palette;
 mod commit_dialog;
 mod components;
@@ -2887,12 +2891,14 @@ impl Waku {
                 provider_detection_remaining: 0,
                 provider_detection_checked_at: None,
                 expanded_provider_settings: None,
+                codex_account_state: codex_accounts::CodexAccountState::default(),
                 provider_path_input,
                 computer_permissions: ComputerPermissions::default(),
                 computer_permission_tx,
                 computer_permission_events,
                 computer_permission_request_pending: false,
                 plan_usage: HashMap::new(),
+                codex_secondary_plan_usage: None,
                 plan_usage_error: HashMap::new(),
                 plan_usage_tx,
                 plan_usage_events,

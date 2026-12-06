@@ -2031,9 +2031,10 @@ function UsageMeter({
   const contextPercent = context?.window
     ? context.tokens * 100 / context.window
     : null
-  const supportsPlanUsage = PLAN_USAGE_PROVIDERS.includes(session.provider)
+  const secondaryCodex = session.provider === 'codex' && Boolean(session.codex_secondary_account)
+  const supportsPlanUsage = !secondaryCodex && PLAN_USAGE_PROVIDERS.includes(session.provider)
   const plan = useQuery({
-    queryKey: daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider),
+    queryKey: daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider, secondaryCodex),
     queryFn: () => fetchPlanUsage(client!, session.provider, settings.data!, providerVersion),
     enabled: open && Boolean(client && config && settings.data && supportsPlanUsage),
     staleTime: 30_000,

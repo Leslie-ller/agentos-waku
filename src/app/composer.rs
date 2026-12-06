@@ -2816,6 +2816,7 @@ impl Waku {
                         .child(self.render_provider_model_control(cx))
                         .children(self.render_model_traits_control(cx))
                         .children(self.render_agent_preset_control(cx))
+                        .children(self.render_codex_account_control(cx))
                         .child(self.render_access_control(cx))
                         .children(self.render_goal_control(cx))
                         .child(div().flex_1())
