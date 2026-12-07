@@ -115,11 +115,18 @@ pub fn probe_provider_version_for(provider: ProviderKind, binary: &Path) -> Opti
     if provider == ProviderKind::Antigravity {
         return crate::agent_profiles::probe_antigravity_version(binary);
     }
+    #[cfg(target_os = "macos")]
+    if provider == ProviderKind::DeepSeek {
+        return probe_cli_version(crate::command_env::command_for_provider(provider, binary).ok()?);
+    }
     probe_provider_version(binary)
 }
 
 pub fn probe_provider_version(binary: &Path) -> Option<String> {
-    let mut command = crate::command_env::command(binary);
+    probe_cli_version(crate::command_env::command(binary))
+}
+
+fn probe_cli_version(mut command: std::process::Command) -> Option<String> {
     let command = command.arg("--version").stdin(std::process::Stdio::null());
     let output = crate::command_env::output(command).ok()?;
     let combined = format!(
