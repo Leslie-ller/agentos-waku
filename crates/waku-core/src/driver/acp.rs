@@ -78,6 +78,54 @@ struct AcpLaunch {
     env: Vec<(String, String)>,
 }
 
+struct DeepSeekPermissionPatch(std::path::PathBuf);
+
+impl DeepSeekPermissionPatch {
+    fn new() -> anyhow::Result<Self> {
+        let root = crate::agent_profiles::profiles_root().join("deepseek-launch");
+        std::fs::create_dir_all(&root)?;
+        let directory = root.canonicalize()?.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&directory)?;
+        let patch = Self(directory);
+        let module = patch.0.join("permission.mjs");
+        std::fs::write(&module, include_str!("deepseek_permission.mjs"))?;
+        let module = serde_json::to_string(
+            module
+                .to_str()
+                .context("DSH permission plugin path is not UTF-8")?,
+        )?;
+        std::fs::write(
+            patch.0.join("permission.patch.yml"),
+            format!("- insert:\n    - id: waku-acp-permission\n      name: {module}\n"),
+        )?;
+        Ok(patch)
+    }
+
+    fn configure(&self, launch: &mut AcpLaunch, mode: RuntimeMode) {
+        let preset = if mode == RuntimeMode::FullAccess {
+            "danger-full-access"
+        } else {
+            "workspace-write"
+        };
+        launch.args.extend([
+            "--patch".to_owned(),
+            self.0
+                .join("permission.patch.yml")
+                .to_string_lossy()
+                .into_owned(),
+        ]);
+        launch
+            .env
+            .push(("WAKU_DSH_PERMISSION_PRESET".into(), preset.into()));
+    }
+}
+
+impl Drop for DeepSeekPermissionPatch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn launch_for(
     provider: ProviderKind,
     binary: &Path,
@@ -179,7 +227,14 @@ impl AcpDriver {
 
         let agy_native_acp_streams_wakeups = provider == ProviderKind::Antigravity
             && crate::agent_profiles::is_antigravity_cli_binary(&binary);
-        let launch = launch_for(provider, &binary, mode, reasoning_effort.as_deref())?;
+        let mut launch = launch_for(provider, &binary, mode, reasoning_effort.as_deref())?;
+        let permission_patch = (provider == ProviderKind::DeepSeek)
+            .then(DeepSeekPermissionPatch::new)
+            .transpose()
+            .context("could not prepare the DeepSeek Harness permissions")?;
+        if let Some(patch) = &permission_patch {
+            patch.configure(&mut launch, mode);
+        }
         let computer_use = if !computer_use_enabled {
             None
         } else {
@@ -257,16 +312,15 @@ impl AcpDriver {
                                 Some(agent) => agent,
                                 None => {
                                     stderr_lines_loop.lock().clear();
-                                    let launch = launch_for(
-                                        provider,
-                                        &binary,
-                                        mode,
-                                        cur_effort.as_deref(),
-                                    )
-                                    .map_err(|err| {
-                                        agent_client_protocol::Error::internal_error()
-                                            .data(err.to_string())
-                                    })?;
+                                    let mut launch =
+                                        launch_for(provider, &binary, mode, cur_effort.as_deref())
+                                            .map_err(|err| {
+                                                agent_client_protocol::Error::internal_error()
+                                                    .data(err.to_string())
+                                            })?;
+                                    if let Some(patch) = &permission_patch {
+                                        patch.configure(&mut launch, mode);
+                                    }
                                     sdk_agent(
                                         provider,
                                         &binary,
