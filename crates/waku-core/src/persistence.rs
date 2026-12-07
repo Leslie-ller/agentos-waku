@@ -1433,7 +1433,7 @@ impl StateStore {
                 write_messages(
                     &transaction,
                     session,
-                    storage.written_messages.get(&session.id).unwrap_or(&EMPTY),
+                    storage.written_messages.get(&session.id),
                 )?,
             ));
             storage.persisted_sessions.insert(session.id);
@@ -1655,8 +1655,6 @@ const UPSERT_MESSAGE: &str = "INSERT INTO messages(
 
 /// Replaces a session's messages with the given list.
 ///
-/// Appending during a turn touches only the new rows; the delete clears any
-/// tail left behind when a conversation is forked or truncated.
 /// Writes the messages whose stored row would actually differ.
 ///
 /// A streaming turn saves once a second, and every one of those saves used to
@@ -1672,7 +1670,7 @@ const UPSERT_MESSAGE: &str = "INSERT INTO messages(
 fn write_messages(
     transaction: &Connection,
     session: &AgentSession,
-    written: &HashMap<Uuid, u64>,
+    written: Option<&HashMap<Uuid, u64>>,
 ) -> io::Result<HashMap<Uuid, u64>> {
     use rusqlite::types::Value;
     let session_id = session.id.to_string();
@@ -1680,7 +1678,7 @@ fn write_messages(
     for (position, message) in session.messages.iter().enumerate() {
         let fingerprint = message_fingerprint(message, position);
         current.insert(message.id, fingerprint);
-        if written.get(&message.id) == Some(&fingerprint) {
+        if written.and_then(|rows| rows.get(&message.id)) == Some(&fingerprint) {
             continue;
         }
         let attachments = if message.attachments.is_empty() {
@@ -1714,12 +1712,34 @@ fn write_messages(
             )
             .map_err(to_io_error)?;
     }
-    transaction
-        .execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND position >= ?2",
-            params![session_id, session.messages.len() as i64],
-        )
+    // The desktop and daemon may assign different IDs to the same streamed
+    // reply. A replaced ID can sit anywhere in the transcript, not just past
+    // the end. Keep the accepted snapshot's IDs as the source of truth.
+    let mut delete = transaction
+        .prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")
         .map_err(to_io_error)?;
+    if let Some(written) = written {
+        for id in written.keys().filter(|id| !current.contains_key(id)) {
+            delete
+                .execute(params![session_id, id.to_string()])
+                .map_err(to_io_error)?;
+        }
+    } else {
+        // After a restart the in-memory cache is empty even for saved sessions.
+        let mut select = transaction
+            .prepare_cached("SELECT id FROM messages WHERE session_id = ?1")
+            .map_err(to_io_error)?;
+        let stored = select
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(to_io_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_io_error)?;
+        for id in stored {
+            if Uuid::parse_str(&id).is_ok_and(|id| !current.contains_key(&id)) {
+                delete.execute(params![session_id, id]).map_err(to_io_error)?;
+            }
+        }
+    }
     Ok(current)
 }
 
@@ -1730,9 +1750,6 @@ fn write_messages(
 /// Folded a word at a time because this runs over the whole transcript on
 /// every save, which is what [`fingerprint`]'s byte-at-a-time loop is too slow
 /// for.
-/// Stand-in for "this connection has written nothing for that session yet".
-static EMPTY: std::sync::LazyLock<HashMap<Uuid, u64>> = std::sync::LazyLock::new(HashMap::new);
-
 fn message_fingerprint(message: &Message, position: usize) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2455,6 +2472,44 @@ mod tests {
             "and so did the append"
         );
 
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn replacing_a_streamed_reply_removes_its_previous_id() {
+        let directory = temporary_directory();
+        let mut store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let id = state.sessions[0].id;
+        let session = &mut state.sessions[0];
+        session.begin_turn("prompt");
+        session.push_message(MessageRole::Assistant, "partial");
+        session.push_message(MessageRole::Assistant, "later message");
+        store.save(&mut state).unwrap();
+
+        for (reopen, reply) in [(false, "complete"), (true, "complete after reconnect")] {
+            if reopen {
+                store = store_in(&directory);
+                let mut loaded = store.load().unwrap();
+                store.hydrate(loaded.session_mut(id).unwrap()).unwrap();
+                state = loaded;
+            }
+            let session = state.session_mut(id).unwrap();
+            let turn_id = session.messages[1].turn_id.unwrap();
+            session.messages[1] = Message::new_for_turn(MessageRole::Assistant, reply, turn_id);
+            store.save(&mut state).unwrap();
+
+            let reader = store_in(&directory);
+            let mut loaded = reader.load().unwrap();
+            let session = loaded.session_mut(id).unwrap();
+            reader.hydrate(session).unwrap();
+            let contents: Vec<_> = session
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect();
+            assert_eq!(contents, ["prompt", reply, "later message"]);
+        }
         fs::remove_dir_all(directory).ok();
     }
 
